@@ -1,0 +1,322 @@
+/// One frame's light. Everything on screen is a single channel of light, so glow, reflection and
+/// colour each happen once for the whole picture.
+namespace film
+
+/// The film is laid out on a 1920x1080 page.
+pub const W: u64 = 1920
+pub const H: u64 = 1080
+/// Pixels per page unit each way, so the picture is 3840x2160. `Stage.glow` is written for 2.
+/// H.264 players expect colour at half resolution, which would blur red edges in a 1080p film.
+pub const K: u64 = 2
+pub const KF: f32 = 2.0
+/// The picture's size in pixels.
+pub const PW: u64 = W * K
+pub const PH: u64 = H * K
+
+pub struct Stage {
+    /// Sharp emission, `PW * PH`.
+    ink: Vec<f32>
+    /// `ink` plus its glow, after `Stage.bloom`.
+    light: Vec<f32>
+}
+
+pub fn Stage.new() -> Stage {
+    Stage { ink: Vec.filled<f32>(PW * PH, 0.0), light: Vec.filled<f32>(PW * PH, 0.0) }
+}
+
+fn clampf(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// A repeatable random number in `[0, 1)`.
+pub fn rnd(a: u64, b: u64) -> f32 {
+    (hash2(a, b) >> 40).to_f32() / 16777216.0
+}
+
+@overflow(wrap)
+pub fn hash2(a: u64, b: u64) -> u64 {
+    let x = a * 0x9e3779b97f4a7c15u64 + b * 0xc2b2ae3d27d4eb4fu64 + 0x165667b19e3779f9u64
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebu64
+    x ^ (x >> 31)
+}
+
+/// Adds a mask with its origin at `(x, y)`, scaled about that origin, between the vertical edges
+/// `clip0` and `clip1`.
+pub fn Stage.stamp(mut st: Stage, s: Sprite, x: f32, y: f32, scale: f32, gain: f32, clip0: f32, clip1: f32) {
+    if s.w == 0 || gain <= 0.0 || scale <= 0.0 { return }
+    let left = x * KF + s.ox * scale
+    let top = y * KF + s.oy * scale
+    let x0 = clampf(std.f32.floor(std.f32.max(left, clip0 * KF)), 0.0, PW.to_f32()).to_u64()
+    let x1 = clampf(std.f32.floor(std.f32.min(left + s.w.to_f32() * scale, clip1 * KF)) + 1.0, 0.0, PW.to_f32()).to_u64()
+    let y0 = clampf(std.f32.floor(top), 0.0, PH.to_f32()).to_u64()
+    let y1 = clampf(std.f32.floor(top + s.h.to_f32() * scale) + 1.0, 0.0, PH.to_f32()).to_u64()
+    if x0 >= x1 || y0 >= y1 { return }
+    let inv = 1.0 / scale
+    let a = s.a.view_of()
+    let ink = st.ink.items.slice_mut(0, PW * PH)
+    for py in y0..y1 {
+        let v = (py.to_f32() + 0.5 - top) * inv - 0.5
+        let fv = std.f32.floor(v)
+        let ty = v - fv
+        for px in x0..x1 {
+            let u = (px.to_f32() + 0.5 - left) * inv - 0.5
+            let fu = std.f32.floor(u)
+            let tx = u - fu
+            let c00 = texel(a, s.w, s.h, fu, fv)
+            let c10 = texel(a, s.w, s.h, fu + 1.0, fv)
+            let c01 = texel(a, s.w, s.h, fu, fv + 1.0)
+            let c11 = texel(a, s.w, s.h, fu + 1.0, fv + 1.0)
+            let c = (c00 * (1.0 - tx) + c10 * tx) * (1.0 - ty) + (c01 * (1.0 - tx) + c11 * tx) * ty
+            if c > 0.0 { ink[py * PW + px] = ink[py * PW + px] + c * gain }
+        }
+    }
+}
+
+@inline(always)
+fn texel(a: [f32], w: u64, h: u64, x: f32, y: f32) -> f32 {
+    if x < 0.0 || y < 0.0 { return 0.0 }
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    if ix >= w || iy >= h { 0.0 } else { a[iy * w + ix] }
+}
+
+/// Adds a mask with its origin at pixel `(x, y)` and no resampling, left of pixel `clip1`.
+@overflow(wrap)
+pub fn Stage.blit(mut st: Stage, s: Sprite, x: u64, y: u64, gain: f32, clip1: u64) {
+    let left = x.to_i64() + s.ox.to_i64()
+    let top = y.to_i64() + s.oy.to_i64()
+    if s.w == 0 || left < 0 || top < 0 { return }
+    let l = left.to_u64()
+    let t = top.to_u64()
+    let lim = std.num.min(clip1, PW)
+    if t + s.h > PH || l >= lim { return }
+    let n = std.num.min(s.w, lim - l)
+    let ink = st.ink.items.slice_mut(0, PW * PH)
+    let a = s.a.view_of()
+    for r in 0..s.h {
+        let row = (t + r) * PW + l
+        for c in 0..n { ink[row + c] = ink[row + c] + a[r * s.w + c] * gain }
+    }
+}
+
+/// Draws a whole line with its left end at `x` and its baseline at `y`.
+pub fn Stage.text(mut st: Stage, line: Line, x: f32, y: f32, scale: f32, gain: f32) {
+    for i in 0..line.glyphs.len() {
+        st.stamp(line.glyphs[i], x + line.xs[i] * scale, y, scale, gain, 0.0, W.to_f32())
+    }
+}
+
+/// A soft-edged rectangle.
+pub fn Stage.rect(mut st: Stage, left: f32, top: f32, right: f32, bottom: f32, gain: f32) {
+    let (x0, y0, x1, y1) = (left * KF, top * KF, right * KF, bottom * KF)
+    let ax = clampf(std.f32.floor(x0), 0.0, PW.to_f32()).to_u64()
+    let bx = clampf(std.f32.floor(x1) + 1.0, 0.0, PW.to_f32()).to_u64()
+    let ay = clampf(std.f32.floor(y0), 0.0, PH.to_f32()).to_u64()
+    let by = clampf(std.f32.floor(y1) + 1.0, 0.0, PH.to_f32()).to_u64()
+    for py in ay..by {
+        let cy = std.f32.min(py.to_f32() + 1.0, y1) - std.f32.max(py.to_f32(), y0)
+        if cy <= 0.0 { continue }
+        for px in ax..bx {
+            let cx = std.f32.min(px.to_f32() + 1.0, x1) - std.f32.max(px.to_f32(), x0)
+            if cx > 0.0 { st.ink[py * PW + px] = st.ink[py * PW + px] + cx * cy * gain }
+        }
+    }
+}
+
+/// Paints a bead of liquid over what is there: `body` at its rim, a small highlight toward the light.
+pub fn bead(mut to: [f32], cx: f32, cy: f32, radius: f32, body: f32, shine: f32) {
+    if radius < 0.3 { return }
+    let (x, y, r) = (cx * KF, cy * KF, radius * KF)
+    let x0 = clampf(x - r - 1.0, 0.0, PW.to_f32()).to_u64()
+    let x1 = clampf(x + r + 2.0, 0.0, PW.to_f32()).to_u64()
+    let y0 = clampf(y - r - 1.0, 0.0, PH.to_f32()).to_u64()
+    let y1 = clampf(y + r + 2.0, 0.0, PH.to_f32()).to_u64()
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let dx = px.to_f32() + 0.5 - x
+            let dy = py.to_f32() + 0.5 - y
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let a = clampf(r - d + 0.5, 0.0, 1.0)
+            if a > 0.0 {
+                let hx = (dx + r * 0.34) / r
+                let hy = (dy + r * 0.38) / r
+                let spec = clampf(1.0 - (hx * hx + hy * hy) * 7.0, 0.0, 1.0)
+                let rim = clampf(d / r, 0.0, 1.0)
+                let v = body * (0.35 + 0.65 * rim * rim * rim) + shine * spec
+                let i = py * PW + px
+                to[i] = to[i] * (1.0 - a) + v * a
+            }
+        }
+    }
+}
+
+/// Draws the current `ink` over the finished `light`, with its own glow.
+pub fn Stage.overlay(mut st: Stage, tight: f32, wide: f32) {
+    let under = st.light.clone()
+    st.bloom(tight, wide)
+    for i in 0..(PW * PH) { st.light[i] = st.light[i] + under[i] }
+}
+
+pub fn Stage.wipe(mut st: Stage) {
+    for i in 0..(PW * PH) { st.ink[i] = 0.0 }
+}
+
+/// Halves a picture, averaging 2x2 blocks.
+@overflow(wrap)
+fn halve(src: [f32], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(dw * dh)
+    for y in 0..dh {
+        let r0 = std.num.min(y * 2, sh - 1) * sw
+        let r1 = std.num.min(y * 2 + 1, sh - 1) * sw
+        for x in 0..dw {
+            let a = x * 2
+            let b = std.num.min(a + 1, sw - 1)
+            out.push((src[r0 + a] + src[r0 + b] + src[r1 + a] + src[r1 + b]) * 0.25)
+        }
+    }
+    out
+}
+
+/// A 7-tap Gaussian in both directions.
+@overflow(wrap)
+fn soften(mut p: Vec<f32>, w: u64, h: u64) {
+    let tmp: Vec<f32> = Vec.filled<f32>(w * h, 0.0)
+    for y in 0..h {
+        let row = p.view_of()[(y * w)..(y * w + w)]
+        let to = tmp.items.slice_mut(y * w, y * w + w)
+        for x in 0..w {
+            if x >= 3 && x + 3 < w {
+                to[x] = row[x] * 0.2270 + (row[x - 1] + row[x + 1]) * 0.1946 + (row[x - 2] + row[x + 2]) * 0.1216 + (row[x - 3] + row[x + 3]) * 0.0703
+            } else {
+                let sum = row[x] * 0.2270
+                let ks: [f32; 3] = [0.1946, 0.1216, 0.0703]
+                for k in 1..4u64 {
+                    sum += (row[if x >= k { x - k } else { 0 }] + row[std.num.min(x + k, w - 1)]) * ks[k - 1]
+                }
+                to[x] = sum
+            }
+        }
+    }
+    let t = tmp.view_of()
+    for y in 0..h {
+        let m1 = (if y >= 1 { y - 1 } else { 0 }) * w
+        let m2 = (if y >= 2 { y - 2 } else { 0 }) * w
+        let m3 = (if y >= 3 { y - 3 } else { 0 }) * w
+        let p1 = std.num.min(y + 1, h - 1) * w
+        let p2 = std.num.min(y + 2, h - 1) * w
+        let p3 = std.num.min(y + 3, h - 1) * w
+        let c = y * w
+        let to = p.items.slice_mut(c, c + w)
+        for x in 0..w {
+            to[x] = t[c + x] * 0.2270 + (t[m1 + x] + t[p1 + x]) * 0.1946 + (t[m2 + x] + t[p2 + x]) * 0.1216 + (t[m3 + x] + t[p3 + x]) * 0.0703
+        }
+    }
+}
+
+/// `dst = dst * keep + enlarged(src) * gain`, with bilinear enlargement by two.
+@overflow(wrap)
+fn enlarge_into(mut dst: [f32], dw: u64, dh: u64, src: [f32], sw: u64, sh: u64, keep: f32, gain: f32) {
+    for y in 0..dh {
+        let v = std.f32.max(y.to_f32() * 0.5 - 0.25, 0.0)
+        let y0 = std.num.min(v.to_u64(), sh - 1)
+        let y1 = std.num.min(y0 + 1, sh - 1)
+        let ty = v - y0.to_f32()
+        let a = src[(y0 * sw)..(y0 * sw + sw)]
+        let b = src[(y1 * sw)..(y1 * sw + sw)]
+        for x in 0..dw {
+            let x0 = if x == 0 { 0 } else { (x - 1) >> 1 }
+            let x1 = std.num.min(x0 + 1, sw - 1)
+            let tx: f32 = if x == 0 { 0.0 } else if (x & 1) == 1 { 0.25 } else { 0.75 }
+            let top = a[x0] * (1.0 - tx) + a[x1] * tx
+            let low = b[x0] * (1.0 - tx) + b[x1] * tx
+            let i = y * dw + x
+            dst[i] = dst[i] * keep + (top * (1.0 - ty) + low * ty) * gain
+        }
+    }
+}
+
+/// Fills `light` with `ink` plus neon glow: a tight halo that hugs the shape, and a wide haze.
+pub fn Stage.bloom(mut st: Stage, tight: f32, wide: f32) {
+    st.glow(0.55 * tight, 0.55 * tight, 0.7 * wide, 0.9 * wide, wide)
+}
+
+/// Glow with the strength of each ring given separately, from `g0`, a few units wide, to `g4`,
+/// which fills the page. Each ring is about twice as wide as the one before it.
+pub fn Stage.glow(mut st: Stage, g0: f32, g1: f32, g2: f32, g3: f32, g4: f32) {
+    let page = halve(st.ink.view_of(), PW, PH, W, H)
+    let a = halve(page.view_of(), W, H, 960, 540)
+    soften(mut a, 960, 540)
+    let b = halve(a.view_of(), 960, 540, 480, 270)
+    soften(mut b, 480, 270)
+    let c = halve(b.view_of(), 480, 270, 240, 135)
+    soften(mut c, 240, 135)
+    let d = halve(c.view_of(), 240, 135, 120, 68)
+    soften(mut d, 120, 68)
+    let e = halve(d.view_of(), 120, 68, 60, 34)
+    soften(mut e, 60, 34)
+    soften(mut e, 60, 34)
+    enlarge_into(mut d.items.slice_mut(0, 120 * 68), 120, 68, e.view_of(), 60, 34, g3, g4)
+    enlarge_into(mut c.items.slice_mut(0, 240 * 135), 240, 135, d.view_of(), 120, 68, g2, 1.0)
+    enlarge_into(mut b.items.slice_mut(0, 480 * 270), 480, 270, c.view_of(), 240, 135, g1, 1.0)
+    enlarge_into(mut a.items.slice_mut(0, 960 * 540), 960, 540, b.view_of(), 480, 270, g0, 1.0)
+    let ink = st.ink.view_of()
+    enlarge_into(mut page.items.slice_mut(0, W * H), W, H, a.view_of(), 960, 540, 0.0, 1.0)
+    let light = st.light.items.slice_mut(0, PW * PH)
+    for i in 0..(PW * PH) { light[i] = ink[i] }
+    enlarge_into(mut light, PW, PH, page.view_of(), W, H, 1.0, 1.0)
+}
+
+/// Shifts bands of the picture sideways: the cut at the end of the title.
+pub fn Stage.tear(mut st: Stage, seed: u64, amount: f32) {
+    if amount <= 0.0 { return }
+    let src = st.light.clone()
+    let y: u64 = 0
+    let k: u64 = 0
+    while y < PH {
+        let band = (26 + (hash2(seed, k) % 120)) * K
+        let on = rnd(seed + 7, k) < 0.55
+        let shift = ((rnd(seed + 13, k) - 0.5) * 2.0 * amount * 460.0 * KF).to_i64()
+        let black = rnd(seed + 29, k) < 0.16 * amount
+        if on || black {
+            for py in y..std.num.min(y + band, PH) {
+                for px in 0..PW {
+                    let sx = px.to_i64() + shift
+                    let v: f32 = if black || sx < 0 || sx >= PW.to_i64() { 0.0 } else { src[py * PW + sx.to_u64()] }
+                    st.light[py * PW + px] = v
+                }
+            }
+        }
+        y += band
+        k += 1
+    }
+}
+
+/// Light to 8-bit colour. Dim light is deep red, bright light runs toward orange by `warm`, and a
+/// little noise hides banding in the dark gradients.
+@overflow(wrap)
+pub fn Stage.develop(st: Stage, frame: u64, warm: f32, fade: f32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(PW * PH * 3)
+    let light = st.light.view_of()
+    let seed = hash2(frame, 77) | 1
+    let hw = PW.to_f32() * 0.5
+    let hh = PH.to_f32() * 0.5
+    for y in 0..PH {
+        let vy = (y.to_f32() - hh) / hh
+        for x in 0..PW {
+            let vx = (x.to_f32() - hw) / hw
+            let shade = (1.0 - 0.24 * (vx * vx + vy * vy) * 0.8) * fade
+            let l = light[y * PW + x] * shade
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            let n = ((seed >> 48).to_f32() / 65536.0 - 0.5) * 2.2
+            let r = 1.0 - 1.0 / (1.0 + l * 1.15 + l * l * 2.6 + l * l * l * 5.0)
+            let hot = clampf(l - 0.72, 0.0, 1.6)
+            let g = r * (0.055 + warm * 0.075) + hot * (0.055 + warm * 0.13)
+            let b = r * 0.075 + hot * 0.06
+            out.push(clampf(r * 255.0 + n, 0.0, 255.0).to_u8())
+            out.push(clampf(g * 255.0 + n * 0.5, 0.0, 255.0).to_u8())
+            out.push(clampf(b * 255.0 + n * 0.5, 0.0, 255.0).to_u8())
+        }
+    }
+    out
+}

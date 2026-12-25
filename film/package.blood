@@ -1,0 +1,16 @@
+/// The Redblood benchmark film. Every frame and every sound is computed in Blood; ffmpeg only
+/// packs them into an MP4, because Blood has no H.264 encoder.
+Package {
+    name: "film"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    entry: "film.main"
+    deps: [
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "timeline", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+        Dep { name: "audio.sfx", source: .Blood, caps: [.Fs] }
+    ]
+}

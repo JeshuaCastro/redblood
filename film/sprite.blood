@@ -1,0 +1,57 @@
+/// Coverage masks for glyphs, rasterized once by Blood's own `svg` package, and lines of text
+/// laid out from them.
+namespace film
+
+/// A coverage mask in pixels. `(ox, oy)` is where its top-left pixel sits relative to the origin.
+pub struct Sprite {
+    w: u64
+    h: u64
+    ox: f32
+    oy: f32
+    a: Vec<f32>
+}
+
+/// One laid-out line: glyph masks, and their x positions in page units.
+pub struct Line {
+    glyphs: Vec<Sprite>
+    xs: Vec<f32>
+    width: f32
+}
+
+pub fn sprite_of(path: svg.PathBuf, sx: f64, sy: f64) -> Sprite { sprite_at(path, sx, sy, 0.0, 0.0) }
+
+/// The mask of `path` with its origin at exactly `(x, y)`, fractions of a pixel included.
+pub fn sprite_at(path: svg.PathBuf, sx: f64, sy: f64, x: f64, y: f64) -> Sprite {
+    let b = svg.path_bbox(path)
+    if !b.valid { return Sprite { w: 0, h: 0, ox: 0.0, oy: 0.0, a: [] } }
+    let x0 = std.f64.floor(b.min_x * sx + x) - 1.0
+    let y0 = std.f64.floor(b.min_y * sy + y) - 1.0
+    let w = (std.f64.floor(b.max_x * sx + x) - x0 + 3.0).to_u64()
+    let h = (std.f64.floor(b.max_y * sy + y) - y0 + 3.0).to_u64()
+    let canvas = try { svg.canvas_try_new(w, h)? } catch {
+        _ => return Sprite { w: 0, h: 0, ox: 0.0, oy: 0.0, a: [] }
+    }
+    let scratch = svg.raster_scratch_new(w, h)
+    let tf = svg.tf_mul(svg.tf_translate(x - x0, y - y0), svg.tf_scale(sx, sy))
+    svg.raster_fill_solid(mut canvas, path, tf, .NonZero, 0xffffffffu32, mut scratch)
+    let a: Vec<f32> = Vec.with_capacity(w * h)
+    for i in 0..(w * h) { a.push(canvas.pixels[i * 4 + 3].to_f32() / 255.0) }
+    Sprite { w, h, ox: x0.to_f32(), oy: y0.to_f32(), a }
+}
+
+/// Sets `text` at `px` page units per em, `stretch` times as wide as drawn, with `tracking` units
+/// added after every glyph.
+pub fn Font.line(f: Font, text: str, px: f64, stretch: f64, tracking: f64) -> Line {
+    let glyphs: Vec<Sprite> = []
+    let xs: Vec<f32> = []
+    let x = 0.0
+    for ch in text.chars() {
+        let g = f.glyph(ch)
+        let path = svg.path_buf_new(64)
+        f.outline(g, mut path)
+        glyphs.push(sprite_of(path, px * stretch * K.to_f64(), px * K.to_f64()))
+        xs.push(x.to_f32())
+        x += f.advance(g) * px * stretch + tracking
+    }
+    Line { glyphs, xs, width: (x - tracking).to_f32() }
+}

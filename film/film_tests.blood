@@ -1,0 +1,32 @@
+namespace film
+
+test "numbers are written the way the results tables write them" {
+    assert grouped(35264) == "35,264"
+    assert grouped(999) == "999"
+    assert grouped(5285090) == "5,285,090"
+    assert fixed(3.56, 1) == "3.6"
+    assert fixed(0.911, 2) == "0.91"
+    assert fixed(2.05, 2) == "2.05"
+    assert fixed(1.999, 1) == "2.0"
+}
+
+fn sample(redblood: f64, no_poll: f64) -> Test {
+    Test {
+        cpu: "x", tool: "t", op: "GET", clients: 1, batch: 1
+        redblood, no_poll, garnet: 100.0, valkey: 50.0
+        redblood_p999: 1.0, garnet_p999: 2.0, valkey_p999: 3.0
+    }
+}
+
+test "the tally counts more than 5 percent either way" {
+    let r = Results { tests: [sample(356.0, 90.0), sample(104.0, 104.0), sample(106.0, 200.0)] }
+    assert r.tally(true) == (2u64, 1u64, 0u64)
+    assert r.tally(false) == (1u64, 1u64, 1u64)
+    let x = r.ratios()
+    assert x[0] < x[1] && x[1] < x[2]
+}
+
+test "every scene starts after the one before it" {
+    let at: [f64; 11] = [HIT, WORDS, FLASHES, RIVAL, RACE_ONE, RACE_MANY, TAIL, FIELD, PRINT, END, DONE]
+    for i in 1..11u64 { assert at[i] > at[i - 1] }
+}

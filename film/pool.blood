@@ -1,0 +1,92 @@
+/// The pool of blood: everything above the waterline, reflected in moving liquid.
+namespace film
+
+/// A ring spreading from `(x, z)` on the surface since `at` seconds.
+@derive(Copy)
+pub struct Splash { at: f32, x: f32, z: f32, power: f32 }
+
+/// Replaces `light` below `level` with the reflection of what is above it. `calm` is how much
+/// swell there is without a splash, and `body` how much the liquid glows by itself.
+pub fn Stage.pool(mut st: Stage, level: f32, t: f32, calm: f32, body: f32, splashes: [Splash]) {
+    let top = (level * KF).to_u64()
+    if top + 1 >= PH { return }
+    let depth = H.to_f32() - level
+    let src = st.light.clone()
+    let s = src.view_of()
+    for row in top..PH {
+        let y = row.to_f32() / KF
+        let d = (y + 0.5 - level) / depth
+        // Perspective: rows near the waterline are far away.
+        let z = 1.0 / (d * 0.92 + 0.08)
+        let near = d * d
+        for col in 0..PW {
+            let x = col.to_f32() / KF
+            let u = (x - 960.0) / 960.0
+            let wx = u * z * 1.5
+            let wz = z * 2.2
+            let nx = 0.0
+            let ny = 0.0
+            // Slow swell from crossing waves.
+            let a1 = wx * 2.1 + wz * 1.3 + t * 1.1
+            let a2 = wx * -3.4 + wz * 2.6 + t * 1.6
+            let a3 = wx * 5.3 + wz * 4.4 - t * 2.0
+            let (s1, c1) = std.f32.sin_cos(a1)
+            let c2 = std.f32.cos(a2 + s1 * 0.8)
+            let c3 = std.f32.cos(a3 + c1 * 1.1)
+            nx += (c1 * 0.9 - c2 * 1.1 + c3 * 0.8) * calm
+            ny += (c1 * 0.7 + c2 * 1.0 + c3 * 0.9) * calm
+            for sp in splashes {
+                let age = t - sp.at
+                if age <= 0.0 { continue }
+                let dx = wx - sp.x
+                let dz = (wz - sp.z) * 0.8
+                let r = std.f32.sqrt(dx * dx + dz * dz) + 0.0001
+                let front = age * 5.5
+                if r > front + 0.4 { continue }
+                let edge = std.f32.min((front + 0.4 - r) * 1.6, 1.0)
+                let fade = sp.power * edge / (1.0 + age * 0.55) / (1.0 + r * 0.35)
+                let w = std.f32.cos(r * 7.5 - age * 9.0 + c2 * 0.5) * fade
+                nx += w * dx / r * 2.0
+                ny += w * dz / r * 2.0
+            }
+            // Bent light travels further the nearer the water is to us.
+            let bend = 1.5 + d * 26.0 + near * 70.0
+            let sx = clampf(x + nx * bend, 0.0, 1919.0) * KF
+            let sy = clampf(level - (y + 1.0 / KF - level) * 1.02 + ny * bend * 0.72, 0.0, level - 1.0 / KF) * KF
+            let x0 = sx.to_u64()
+            let y0 = sy.to_u64()
+            let x1 = std.num.min(x0 + 1, PW - 1)
+            let y1 = std.num.min(y0 + 1, top)
+            let fx = sx - x0.to_f32()
+            let fy = sy - y0.to_f32()
+            let mirror = (s[y0 * PW + x0] * (1.0 - fx) + s[y0 * PW + x1] * fx) * (1.0 - fy) + (s[y1 * PW + x0] * (1.0 - fx) + s[y1 * PW + x1] * fx) * fy
+            let facing = clampf(0.46 - d * 0.16 + ny * 0.10, 0.08, 0.85)
+            let crest = clampf(ny * 0.5 + nx * 0.18 - 0.16, 0.0, 1.0)
+            let far = std.f32.exp(-d * 3.2)
+            let glow = body * (0.05 + far * 0.13 + crest * crest * 0.34 * (0.35 + far) * std.f32.exp(-u * u * 1.6))
+            st.light[row * PW + col] = mirror * facing + glow
+        }
+    }
+    // The waterline itself catches a thin line of light.
+    for x in 0..PW {
+        let u = (x.to_f32() / KF - 960.0) / 960.0
+        let v = body * 0.30 * std.f32.exp(-u * u * 2.2)
+        for row in top..(top + K) { st.light[row * PW + x] = st.light[row * PW + x] + v }
+    }
+}
+
+/// Faint curtains of red light behind the title, brightest at the waterline.
+pub fn Stage.curtains(mut st: Stage, level: f32, t: f32, gain: f32) {
+    if gain <= 0.0 { return }
+    let cols: Vec<f32> = Vec.with_capacity(PW)
+    for x in 0..PW {
+        let u = (x.to_f32() / KF - 960.0) / 960.0
+        let a = std.f32.sin(u * 9.0 + t * 0.21) * 0.5 + std.f32.sin(u * 23.0 - t * 0.33) * 0.3 + std.f32.sin(u * 41.0 + 1.3 + t * 0.12) * 0.2
+        cols.push(std.f32.exp(-u * u * 1.5) * (0.62 + a * 0.38))
+    }
+    for y in 0..(level * KF).to_u64() {
+        let k = (level - y.to_f32() / KF) / level
+        let v = gain * (std.f32.exp(-k * 5.0) * 0.14 + std.f32.exp(-k * 1.3) * 0.075)
+        for x in 0..PW { st.light[y * PW + x] = st.light[y * PW + x] + cols[x] * v }
+    }
+}

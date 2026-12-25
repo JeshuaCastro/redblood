@@ -1,0 +1,192 @@
+/// The soundtrack, synthesized with Blood's `audio` packages from the same scene times as the
+/// picture.
+namespace film
+
+fn ns(s: f64) -> u64 { timeline.sec(s) }
+
+/// One heartbeat: two low thumps.
+fn heart(mut tr: audio.sfx.Track, at: f64, gain: f64) {
+    tr.sub_lock(ns(at), 74.0, 41.0, 210.0, gain)
+    tr.sub_lock(ns(at + 0.24), 62.0, 37.0, 170.0, gain * 0.62)
+}
+
+/// A neon tube catching: two clicks and a buzz.
+fn tube(mut tr: audio.sfx.Track, at: f64, lvl: audio.sfx.FoleyLevel) {
+    tr.key_press(ns(at), -0.1, lvl)
+    tr.key_press(ns(at + 0.09), 0.1, lvl)
+    tr.lock_hit(ns(at + 0.19), 880.0, 0.0, lvl)
+}
+
+/// One race: the edge runs, everyone else stops, the winner locks in.
+fn race_sound(mut tr: audio.sfx.Track, at: f64) {
+    let from = at + RACE_FROM
+    let end = from + RACE_FOR
+    tr.add_cinema_impact(at, 1.15, -13.0)
+    tr.whoosh(ns(from), RACE_FOR * 1000.0, 240.0, 2600.0, -0.7, 0.7, .Tactile)
+    for i in 0..40u64 {
+        let u = i.to_f64() / 40.0
+        tr.ticker_tick(ns(from + u * RACE_FOR), 0.9 + u * 1.1, 0.035 + u * 0.05)
+    }
+    tr.add_cinema_impact(end, 0.9, -7.5)
+    tr.lock_hit(ns(end), 1318.5, 0.0, .Accent)
+    tube(mut tr, end + 0.15, .Tactile)
+}
+
+/// A big hit: a reversed swell of `lead` seconds into a drum.
+fn blow(mut sc: audio.Score, at: f64, lead: f64, midi: f32, vel: f32) {
+    if lead > 0.0 {
+        sc.swell(audio.SwellCue { end_ns: ns(at), len_ns: ns(lead), midi: midi + 24.0, gain_db: -7.0, breath: 0.6 })
+    }
+    sc.boom(audio.BoomSpec { at_ns: ns(at), midi, vel, decay_ms: 1500.0, room: 0.7 })
+}
+
+/// Low brass on the biggest hits. A horn holds its note at full strength, so each one is faded by
+/// hand: loud on the cut, gone before the next.
+fn brass() -> audio.Buffer {
+    let at: [f64; 6] = [HIT, WORDS + 1.5, RIVAL, RACE_ONE + RACE_FROM + RACE_FOR, FIELD + BARS_FROM + 64.0 * BARS_GAP, END]
+    let hold: [f64; 6] = [4.0, 1.4, 2.3, 1.8, 3.4, 4.0]
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_phrygian(), ns(DONE))
+    for i in 0..6u64 {
+        let midi: f32 = if i == 2 { 39.0 } else { 38.0 }
+        sc.braam(audio.BraamSpec { at_ns: ns(at[i]), dur_ns: ns(hold[i]), midi, vel: 0.8, swell_ms: 90.0, grit: 0.6, room: 0.5 })
+    }
+    let out = sc.bounce_raw(audio.KitBank.empty())
+    let hit: u64 = 0
+    for f in 0..(out.samples.len() / 2) {
+        let t = f.to_f64() / audio.SR.to_f64()
+        while hit + 1 < 6 && t >= at[hit + 1] { hit += 1 }
+        let age = ((t - at[hit]) / hold[hit]).to_f32()
+        let g: f32 = if age <= 0.0 || age >= 1.0 { 0.0 } else { std.f32.exp(-age * 3.6) * (1.0 - age) }
+        out.samples[f * 2] = out.samples[f * 2] * g
+        out.samples[f * 2 + 1] = out.samples[f * 2 + 1] * g
+    }
+    out
+}
+
+/// A bass pulse that opens up over `beats` sixteenths.
+fn pulse(mut sc: audio.Score, from: f64, count: u64, midi: f32, vel: f32) {
+    for i in 0..count {
+        let u = i.to_f32() / count.to_f32()
+        let accent: f32 = if i % 4 == 0 { 1.0 } else { 0.72 }
+        sc.reese_note(audio.ReeseSpec {
+            at_ns: ns(from + i.to_f64() * 0.125)
+            dur_ns: ns(0.085)
+            midi: if i % 8 >= 6 { midi + 1.0 } else { midi }
+            vel: vel * accent * (0.6 + 0.4 * u)
+            tone: audio.ReeseTone { cutoff_hz: 170.0 + 1500.0 * u * u, resonance: 0.42 }
+        })
+    }
+}
+
+/// The music: D, dark, at 120 beats a minute, so that every cut lands on a beat.
+fn music() -> audio.Buffer {
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_phrygian(), ns(DONE))
+    sc.space(3.4, 24.0, 0.55, 1.2)
+    blow(mut sc, HIT, 1.3, 26.0, 1.2)
+    for i in 0..4u64 {
+        let last = i == 3
+        blow(mut sc, WORDS + i.to_f64() * 0.5, 0.0, if last { 26.0 } else { 33.0 }, if last { 1.0 } else { 0.55 })
+    }
+    for i in 0..3u64 { blow(mut sc, FLASHES + i.to_f64() * 0.5, 0.0, 31.0 - i.to_f32() * 2.0, 0.8) }
+    blow(mut sc, RIVAL, 0.45, 27.0, 1.05)
+    for at in [RACE_ONE, RACE_MANY] {
+        blow(mut sc, at, 0.0, 33.0, 0.5)
+        pulse(mut sc, at + RACE_FROM, 20, 26.0, 0.95)
+        blow(mut sc, at + RACE_FROM + RACE_FOR, 0.5, 26.0, 1.05)
+    }
+    blow(mut sc, TAIL, 0.4, 26.0, 0.9)
+    for i in 0..3u64 {
+        let g = audio.GlassSpec { at_ns: ns(TAIL + 0.1), midi: [50.0f32, 57.0f32, 63.0f32][i], vel: 0.42, pan: i.to_f32() * 0.5 - 0.5, attack_ms: 700.0, decay_mul: 4.0, detune_cents: 7.0 }
+        sc.glass(g)
+        sc.glass(audio.GlassSpec { at_ns: ns(PRINT + 0.1), vel: 0.34, ..g })
+    }
+    blow(mut sc, FIELD, 0.4, 26.0, 0.85)
+    pulse(mut sc, FIELD + BARS_FROM - 0.2, 24, 26.0, 0.85)
+    blow(mut sc, FIELD + BARS_FROM + 64.0 * BARS_GAP, 1.0, 26.0, 1.25)
+    blow(mut sc, PRINT, 0.0, 31.0, 0.6)
+    blow(mut sc, END, 0.9, 26.0, 1.25)
+    sc.master_target(-17.0, -2.0)
+    sc.bounce(audio.KitBank.empty())
+}
+
+pub fn soundtrack(c: Cast) -> audio.Buffer {
+    let tr = audio.sfx.Track.new(ns(DONE), audio.SR)
+    tr.add_studio_bed(DONE, 41.2, -40.0)
+    tr.mix_buffer(music(), 0, -2.0)
+    tr.mix_buffer(brass(), 0, -7.0)
+    // A drop, falling.
+    tr.glide_tone(ns(0.72), 760.0, 1500.0, 420.0, 0.0, 0.0, 0.05)
+    tr.add_anticipation_riser(HIT, 1.3, -15.0)
+    tr.add_cinema_impact(HIT, 0.72, -2.5)
+    tr.tap(ns(HIT), 1250.0, 0.35, 120.0, 0.3, 0.0, 0.25)
+    for i in 0..14u64 {
+        let at = HIT + 0.35 + rnd(i, 61).to_f64() * 1.5
+        tr.tap(ns(at), 700.0 + rnd(i, 62).to_f64() * 1500.0, 0.45, 70.0, 0.15, (rnd(i, 63) - 0.5) * 1.6, 0.05)
+    }
+    tube(mut tr, HIT + 0.02, .Accent)
+    let beat = 2.5
+    while beat < WORDS - 0.5 {
+        heart(mut tr, beat, 0.42)
+        beat += 1.0
+    }
+    tr.whoosh(ns(WORDS - 0.24), 240.0, 3200.0, 300.0, -0.5, 0.5, .Accent)
+    for i in 0..4u64 {
+        tr.add_cinema_impact(WORDS + i.to_f64() * 0.5, 1.0 - i.to_f64() * 0.07, if i == 3 { -6.0 } else { -13.0 })
+    }
+    heart(mut tr, WORDS + 2.0, 0.36)
+    for i in 0..3u64 {
+        let at = FLASHES + i.to_f64() * 0.5
+        tr.proof_stamp(ns(at), .Hero)
+        tr.lock_hit(ns(at), 988.0 + i.to_f64() * 220.0, i.to_f32() * 0.5 - 0.5, .Accent)
+    }
+    tr.add_anticipation_riser(RIVAL, 0.9, -17.0)
+    tr.add_cinema_impact(RIVAL, 0.75, -4.0)
+    tube(mut tr, RIVAL, .Accent)
+    heart(mut tr, RIVAL + 1.0, 0.40)
+    heart(mut tr, RIVAL + 1.75, 0.46)
+    race_sound(mut tr, RACE_ONE)
+    race_sound(mut tr, RACE_MANY)
+    // The drips stretch, and each stops with a drop.
+    tr.add_cinema_impact(TAIL, 0.85, -7.0)
+    let bout = c.results.find("epyc-7763", "redis-benchmark", "GET", 50, 1)
+    let times: [f64; 3] = [bout.redblood_p999, bout.garnet_p999, bout.valkey_p999]
+    let longest = std.f64.max(times[1], times[2])
+    tr.glide_tone(ns(TAIL + DRIP_FROM), DRIP_FOR * 1000.0, 330.0, 105.0, -0.2, 0.4, 0.045)
+    for i in 0..3u64 {
+        let at = TAIL + DRIP_FROM + times[i] / longest * DRIP_FOR
+        let pan = i.to_f32() * 0.6 - 0.6
+        tr.tap(ns(at), 1250.0 - i.to_f64() * 330.0, 0.4, 150.0, 0.25, pan, if i == 0 { 0.34 } else { 0.22 })
+        tr.lock_hit(ns(at), 1174.7 / (1.0 + i.to_f64() * 0.5), pan, if i == 0 { .Accent } else { .Tactile })
+        heart(mut tr, TAIL + 1.0 + i.to_f64() * 1.25, 0.36)
+    }
+    // Sixty-four bars climb a ladder.
+    tr.add_cinema_impact(FIELD, 0.8, -8.0)
+    let ratios = c.results.ratios()
+    for i in 0..ratios.len() {
+        let at = FIELD + BARS_FROM + i.to_f64() * BARS_GAP
+        let pan = i.to_f32() / 32.0 - 1.0
+        tr.add_harmonic_tick(at, audio.sfx.harmonic_tick_hz(i / 6), pan * 0.7, -19.0)
+    }
+    let full = FIELD + BARS_FROM + 64.0 * BARS_GAP
+    tr.add_anticipation_riser(full, 2.2, -16.0)
+    tr.add_cinema_impact(full, 0.72, -3.5)
+    tr.verify_chime(ns(full + 0.05), .Accent)
+    heart(mut tr, full + 1.0, 0.40)
+    heart(mut tr, full + 2.0, 0.34)
+    tr.add_cinema_impact(PRINT, 1.1, -12.0)
+    tube(mut tr, PRINT, .Tactile)
+    for i in 0..6u64 { tr.key_press(ns(PRINT + 0.5 + i.to_f64() * 0.42), 0.0, .Accent) }
+    heart(mut tr, PRINT + 3.6, 0.32)
+    heart(mut tr, PRINT + 4.6, 0.32)
+    tr.add_anticipation_riser(END, 1.0, -16.0)
+    tr.add_cinema_impact(END, 0.68, -3.0)
+    tube(mut tr, END, .Accent)
+    heart(mut tr, END + 1.4, 0.42)
+    heart(mut tr, END + 2.4, 0.38)
+    heart(mut tr, END + 3.4, 0.32)
+    // The sign goes out.
+    let off = DONE - 1.15
+    for i in 0..4u64 { tr.key_press(ns(off + i.to_f64() * 0.11), 0.0, .Accent) }
+    tr.sub_lock(ns(off + 0.05), 70.0, 28.0, 700.0, 0.5)
+    audio.sfx.Track.master_clean(move tr, -15.0, -1.5)
+}

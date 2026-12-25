@@ -4,6 +4,10 @@
 
 A Redis-compatible in-memory server written from scratch in [Blood](https://github.com/anomalyco/blood). It speaks RESP2, runs one event loop per core over 64 lock-striped shards, and can persist to an append-only log or a snapshot. There is no garbage collector, no `std.Unsafe`, and no dependency outside Blood's standard library.
 
+[![Red neon letters spelling REDBLOOD, reflected in a pool of blood](film/poster.jpg)](https://github.com/JeshuaCastro/redblood/releases/download/film-v1/redblood-benchmark-film.mp4)
+
+**[Watch the benchmarks as a 47-second film](https://github.com/JeshuaCastro/redblood/releases/tag/film-v1)**, rendered by a program written in Blood. Its source is in [`film/`](film).
+
 > [!WARNING]
 > **Pre-alpha. Use it only for experiments on a machine or network you trust.**
 > Blood itself is young, and this server is younger. It has no TLS, and Blood's own TLS and crypto have not been audited. `--requirepass` compares a plaintext password sent over a plaintext connection. The on-disk formats may change without notice. Don't keep your only copy of anything in it.
@@ -140,10 +144,11 @@ A lookup in a big table mostly waits for memory, about 100 ns each time. A CPU c
 | [`inline_table.blood`](inline_table.blood) | The string table: 128-byte buckets, linear hashing, overflow arena |
 | [`resp.blood`](resp.blood) | RESP parsing and replies |
 | [`aof.blood`](aof.blood), [`snapshot.blood`](snapshot.blood) | Persistence |
+| [`film/`](film) | The benchmark film: its own package, not part of the server |
 | [`research/`](research) | Notes and tools from designing the storage engine. Historical: its numbers don't describe the current code |
 
 `compact_table.blood`, `segmented_table.blood`, `v6_tables.blood` and `sync_bench.blood` are earlier designs. The server uses a few helpers from the first; the rest only serve the `--bench-*` options.
 
 ## Licence
 
-No licence has been chosen yet, so for now you can read the code but have no general permission to reuse it.
+[MIT](LICENSE). The fonts in [`film/fonts`](film/fonts) keep their own licence, the SIL Open Font License.

@@ -1,0 +1,241 @@
+/// Reads TrueType outlines (`cmap` format 4, `hmtx`, `loca`, `glyf`) into `svg.PathBuf` paths.
+/// Kerning tables are not read: display text is spaced with explicit tracking instead.
+namespace film
+
+@derive(std.Show)
+pub enum FontError {
+    MissingTable { tag: str }
+    Unsupported { what: str }
+}
+
+pub struct Font {
+    data: Vec<u8>
+    units: f64
+    loca: u64
+    long_loca: bool
+    glyf: u64
+    hmtx: u64
+    hmetrics: u64
+    cmap4: u64
+}
+
+fn be16(d: [u8], at: u64) -> u64 { (d[at].to_u64() << 8) | d[at + 1].to_u64() }
+
+fn be32(d: [u8], at: u64) -> u64 { (be16(d, at) << 16) | be16(d, at + 2) }
+
+fn bei16(d: [u8], at: u64) -> f64 {
+    let v = be16(d, at)
+    if v >= 32768 { v.to_f64() - 65536.0 } else { v.to_f64() }
+}
+
+fn table(d: [u8], tag: str) -> u64 fails { FontError } {
+    let want = std.bytes.of_str(tag)
+    for i in 0..be16(d, 4) {
+        let rec = 12 + i * 16
+        if d[rec] == want[0] && d[rec + 1] == want[1] && d[rec + 2] == want[2] && d[rec + 3] == want[3] {
+            return be32(d, rec + 8)
+        }
+    }
+    fail .MissingTable { tag: tag.clone() }
+}
+
+pub fn Font.parse(move data: Vec<u8>) -> Font fails { FontError } {
+    let d = data.view_of()
+    let head = table(d, "head")?
+    let hhea = table(d, "hhea")?
+    let cmap = table(d, "cmap")?
+    let cmap4: u64 = 0
+    for i in 0..be16(d, cmap + 2) {
+        let sub = cmap + be32(d, cmap + 4 + i * 8 + 4)
+        if be16(d, sub) == 4 { cmap4 = sub }
+    }
+    if cmap4 == 0 { fail .Unsupported { what: "cmap without format 4" } }
+    let units = be16(d, head + 18).to_f64()
+    let long_loca = be16(d, head + 50) == 1
+    let loca = table(d, "loca")?
+    let glyf = table(d, "glyf")?
+    let hmtx = table(d, "hmtx")?
+    let hmetrics = be16(d, hhea + 34)
+    Font { data: move data, units, loca, long_loca, glyf, hmtx, hmetrics, cmap4 }
+}
+
+/// The glyph for a code point in the Basic Multilingual Plane, or 0 (`.notdef`).
+pub fn Font.glyph(f: Font, code: u32) -> u64 {
+    let d = f.data.view_of()
+    let c = code.to_u64()
+    let segx2 = be16(d, f.cmap4 + 6)
+    let ends = f.cmap4 + 14
+    let starts = ends + segx2 + 2
+    let deltas = starts + segx2
+    let offsets = deltas + segx2
+    let i: u64 = 0
+    while i < segx2 {
+        if c <= be16(d, ends + i) {
+            let start = be16(d, starts + i)
+            if c < start { return 0 }
+            let delta = be16(d, deltas + i)
+            let off = be16(d, offsets + i)
+            if off == 0 { return (c + delta) & 65535 }
+            let g = be16(d, offsets + i + off + (c - start) * 2)
+            return if g == 0 { 0 } else { (g + delta) & 65535 }
+        }
+        i += 2
+    }
+    0
+}
+
+pub fn Font.advance(f: Font, glyph: u64) -> f64 {
+    let ix = if glyph < f.hmetrics { glyph } else { f.hmetrics - 1 }
+    be16(f.data.view_of(), f.hmtx + ix * 4).to_f64() / f.units
+}
+
+fn glyph_at(f: Font, glyph: u64) -> (u64, u64) {
+    let d = f.data.view_of()
+    if f.long_loca {
+        (be32(d, f.loca + glyph * 4), be32(d, f.loca + glyph * 4 + 4))
+    } else {
+        (be16(d, f.loca + glyph * 2) * 2, be16(d, f.loca + glyph * 2 + 2) * 2)
+    }
+}
+
+/// Appends the glyph's outline in em units, y down, with its origin on the baseline.
+pub fn Font.outline(f: Font, glyph: u64, mut out: svg.PathBuf) {
+    outline_into(f, glyph, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0, mut out)
+}
+
+fn outline_into(f: Font, glyph: u64, a: f64, b: f64, c: f64, e: f64, tx: f64, ty: f64, depth: u64, mut out: svg.PathBuf) {
+    let (from, to) = glyph_at(f, glyph)
+    if to <= from || depth > 6 { return }
+    let d = f.data.view_of()
+    let at = f.glyf + from
+    let contours = be16(d, at)
+    let u = f.units
+    if contours >= 32768 {
+        // A composite: parts drawn through their own offset and scale.
+        let p = at + 10
+        let more = true
+        while more {
+            let flags = be16(d, p)
+            let part = be16(d, p + 2)
+            p += 4
+            let dx = 0.0
+            let dy = 0.0
+            if (flags & 1) != 0 {
+                dx = bei16(d, p)
+                dy = bei16(d, p + 2)
+                p += 4
+            } else {
+                let bx = d[p].to_f64()
+                let by = d[p + 1].to_f64()
+                dx = if bx >= 128.0 { bx - 256.0 } else { bx }
+                dy = if by >= 128.0 { by - 256.0 } else { by }
+                p += 2
+            }
+            let sx = 1.0
+            let sy = 1.0
+            let s01 = 0.0
+            let s10 = 0.0
+            if (flags & 8) != 0 {
+                sx = bei16(d, p) / 16384.0
+                sy = sx
+                p += 2
+            } else if (flags & 64) != 0 {
+                sx = bei16(d, p) / 16384.0
+                sy = bei16(d, p + 2) / 16384.0
+                p += 4
+            } else if (flags & 128) != 0 {
+                sx = bei16(d, p) / 16384.0
+                s01 = bei16(d, p + 2) / 16384.0
+                s10 = bei16(d, p + 4) / 16384.0
+                sy = bei16(d, p + 6) / 16384.0
+                p += 8
+            }
+            outline_into(
+                f, part,
+                a * sx + c * s01, b * sx + e * s01, a * s10 + c * sy, b * s10 + e * sy,
+                a * dx + c * dy + tx, b * dx + e * dy + ty,
+                depth + 1, mut out,
+            )
+            more = (flags & 32) != 0
+        }
+        return
+    }
+    let ends_at = at + 10
+    let n = be16(d, ends_at + contours * 2 - 2) + 1
+    let p = ends_at + contours * 2
+    p += 2 + be16(d, p)
+    let flags: Vec<u8> = Vec.with_capacity(n)
+    while flags.len() < n {
+        let fl = d[p]
+        p += 1
+        flags.push(fl)
+        if (fl & 8u8) != 0u8 {
+            for _ in 0..d[p].to_u64() { flags.push(fl) }
+            p += 1
+        }
+    }
+    let xs: Vec<f64> = Vec.with_capacity(n)
+    let ys: Vec<f64> = Vec.with_capacity(n)
+    let v = 0.0
+    for i in 0..n {
+        if (flags[i] & 2u8) != 0u8 {
+            v += if (flags[i] & 16u8) != 0u8 { d[p].to_f64() } else { -(d[p].to_f64()) }
+            p += 1
+        } else if (flags[i] & 16u8) == 0u8 {
+            v += bei16(d, p)
+            p += 2
+        }
+        xs.push(v)
+    }
+    v = 0.0
+    for i in 0..n {
+        if (flags[i] & 4u8) != 0u8 {
+            v += if (flags[i] & 32u8) != 0u8 { d[p].to_f64() } else { -(d[p].to_f64()) }
+            p += 1
+        } else if (flags[i] & 32u8) == 0u8 {
+            v += bei16(d, p)
+            p += 2
+        }
+        ys.push(v)
+    }
+    for i in 0..n {
+        let x = a * xs[i] + c * ys[i] + tx
+        let y = b * xs[i] + e * ys[i] + ty
+        xs[i] = x / u
+        ys[i] = -y / u
+    }
+    let first: u64 = 0
+    for k in 0..contours {
+        let last = be16(d, ends_at + k * 2)
+        if last >= first + 1 { contour(flags.view_of(), xs.view_of(), ys.view_of(), first, last, mut out) }
+        first = last + 1
+    }
+}
+
+fn contour(flags: [u8], xs: [f64], ys: [f64], first: u64, last: u64, mut out: svg.PathBuf) {
+    let n = last - first + 1
+    let on0 = (flags[first] & 1u8) != 0u8
+    let on1 = (flags[last] & 1u8) != 0u8
+    // Start on a real point, or midway between two control points if neither end has one.
+    let sx = if on0 { xs[first] } else if on1 { xs[last] } else { (xs[first] + xs[last]) * 0.5 }
+    let sy = if on0 { ys[first] } else if on1 { ys[last] } else { (ys[first] + ys[last]) * 0.5 }
+    out.move_to(sx, sy)
+    let cx = 0.0
+    let cy = 0.0
+    let pending = false
+    for s in (if on0 { 1u64 } else { 0u64 })..n {
+        let i = first + s
+        let on = (flags[i] & 1u8) != 0u8
+        if on {
+            if pending { out.quad_to(cx, cy, xs[i], ys[i]) } else { out.line_to(xs[i], ys[i]) }
+            pending = false
+        } else {
+            if pending { out.quad_to(cx, cy, (cx + xs[i]) * 0.5, (cy + ys[i]) * 0.5) }
+            cx = xs[i]
+            cy = ys[i]
+            pending = true
+        }
+    }
+    if pending { out.quad_to(cx, cy, sx, sy) }
+    out.close()
+}
