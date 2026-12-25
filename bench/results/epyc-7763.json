@@ -1,0 +1,1748 @@
+{
+ "env": {
+  "date": "2026-12-25",
+  "cpu": "AMD EPYC 7763 64-Core Processor",
+  "cores": 4,
+  "power": "ok",
+  "os": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "load_average": [
+   3.1,
+   3.2,
+   2.1
+  ],
+  "redblood_commit": "6c1c4e7",
+  "blood": "blood 0.0.22 (#22a8a91f, store vintage #97d9c993)",
+  "garnet": "2.2.15",
+  "valkey": "Valkey server v=9.2.2 sha=c9494773:0 malloc=jemalloc-5.3.0 bits=64 build=c414bce49c0616ca",
+  "tool": "valkey-benchmark 9.2.2 (git:c9494773)",
+  "commands": {
+   "Redblood": "redblood --workers 2",
+   "Redblood, no polling": "redblood --workers 2 --busy-poll 0",
+   "Garnet": "GarnetServer --bind 127.0.0.1 --no-obj --memory 4g --index 128m --minthreads 2 --maxthreads 2",
+   "Garnet, free threads": "GarnetServer --bind 127.0.0.1 --no-obj --memory 4g --index 128m",
+   "Valkey": "valkey-server --save  --appendonly no --io-threads 2"
+  },
+  "args": {
+   "rounds": 3,
+   "seconds": 3.0,
+   "keys": 1000000,
+   "size": 64,
+   "threads": 2,
+   "client_threads": 2,
+   "no_poll": true,
+   "tune_garnet": false,
+   "max_other": 1.0,
+   "out": null,
+   "anyway": false
+  }
+ },
+ "memory": {
+  "Redblood": {
+   "empty_mib": 4,
+   "loaded_mib": 149,
+   "peak_mib": 291
+  },
+  "Redblood, no polling": {
+   "empty_mib": 4,
+   "loaded_mib": 149,
+   "peak_mib": 290
+  },
+  "Garnet": {
+   "empty_mib": 74,
+   "loaded_mib": 309,
+   "peak_mib": 430
+  },
+  "Garnet, free threads": {
+   "empty_mib": 75,
+   "loaded_mib": 309,
+   "peak_mib": 426
+  },
+  "Valkey": {
+   "empty_mib": 9,
+   "loaded_mib": 122,
+   "peak_mib": 235
+  }
+ },
+ "results": [
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Redblood",
+   "rounds": [
+    35335,
+    35264,
+    35194
+   ],
+   "other_cores": [
+    0.05,
+    0.0,
+    0.0
+   ],
+   "rps": 35264.47,
+   "p50": 0.023,
+   "p99": 0.055,
+   "p99.9": 0.079
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 1,
+   "server": "Redblood",
+   "rounds": [
+    95827,
+    104463,
+    104393
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.06
+   ],
+   "rps": 104393.07,
+   "p50": 0.215,
+   "p99": 0.559,
+   "p99.9": 0.911
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 16,
+   "server": "Redblood",
+   "rounds": [
+    1197366,
+    1305273,
+    1303971
+   ],
+   "other_cores": [
+    0.11,
+    0.21,
+    0.0
+   ],
+   "rps": 1303970.62,
+   "p50": 0.271,
+   "p99": 0.719,
+   "p99.9": 1.191
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 128,
+   "server": "Redblood",
+   "rounds": [
+    5285090,
+    4874073,
+    5301790
+   ],
+   "other_cores": [
+    0.11,
+    0.0,
+    0.09
+   ],
+   "rps": 5285090.0,
+   "p50": 0.967,
+   "p99": 2.079,
+   "p99.9": 3.111
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Redblood",
+   "rounds": [
+    35351,
+    35280,
+    35198
+   ],
+   "other_cores": [
+    0.06,
+    0.0,
+    0.0
+   ],
+   "rps": 35280.11,
+   "p50": 0.023,
+   "p99": 0.055,
+   "p99.9": 0.079
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 1,
+   "server": "Redblood",
+   "rounds": [
+    95827,
+    104463,
+    104393
+   ],
+   "other_cores": [
+    0.0,
+    0.24,
+    0.06
+   ],
+   "rps": 104393.07,
+   "p50": 0.215,
+   "p99": 0.543,
+   "p99.9": 1.023
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 16,
+   "server": "Redblood",
+   "rounds": [
+    1497755,
+    1381273,
+    1380354
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.08
+   ],
+   "rps": 1381272.62,
+   "p50": 0.271,
+   "p99": 0.695,
+   "p99.9": 1.047
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 128,
+   "server": "Redblood",
+   "rounds": [
+    4784684,
+    5214012,
+    4805564
+   ],
+   "other_cores": [
+    0.06,
+    0.0,
+    0.0
+   ],
+   "rps": 4805564.0,
+   "p50": 0.647,
+   "p99": 2.047,
+   "p99.9": 3.191
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Redblood",
+   "rounds": [
+    45840,
+    44888,
+    46730
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 45840.0,
+   "p50": 0.02,
+   "p99": 0.037,
+   "p99.9": 0.05
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 16,
+   "server": "Redblood",
+   "rounds": [
+    818510,
+    824181,
+    797094
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 818510.0,
+   "p50": 0.036,
+   "p99": 0.064,
+   "p99.9": 0.088
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 64,
+   "server": "Redblood",
+   "rounds": [
+    1619577,
+    1618087,
+    1636607
+   ],
+   "other_cores": [
+    0.05,
+    0.04,
+    0.07
+   ],
+   "rps": 1619577.0,
+   "p50": 0.076,
+   "p99": 0.111,
+   "p99.9": 0.152
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 1024,
+   "server": "Redblood",
+   "rounds": [
+    6767927,
+    6774445,
+    6555577
+   ],
+   "other_cores": [
+    0.23,
+    0.22,
+    0.27
+   ],
+   "rps": 6767927.0,
+   "p50": 0.277,
+   "p99": 0.414,
+   "p99.9": 0.617
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 4096,
+   "server": "Redblood",
+   "rounds": [
+    7071295,
+    6961038,
+    7010496
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 7010496.0,
+   "p50": 1.037,
+   "p99": 1.686,
+   "p99.9": 2.271
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Redblood",
+   "rounds": [
+    43317,
+    45858,
+    44648
+   ],
+   "other_cores": [
+    0.27,
+    0.28,
+    0.29
+   ],
+   "rps": 44648.0,
+   "p50": 0.02,
+   "p99": 0.038,
+   "p99.9": 0.052
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 2,
+   "pipeline": 64,
+   "server": "Redblood",
+   "rounds": [
+    1615700,
+    1619064,
+    1630801
+   ],
+   "other_cores": [
+    0.08,
+    0.08,
+    0.07
+   ],
+   "rps": 1619064.0,
+   "p50": 0.077,
+   "p99": 0.11,
+   "p99.9": 0.146
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 2,
+   "pipeline": 4096,
+   "server": "Redblood",
+   "rounds": [
+    7007885,
+    6939885,
+    7105426
+   ],
+   "other_cores": [
+    0.0,
+    0.08,
+    0.0
+   ],
+   "rps": 7007885.0,
+   "p50": 1.156,
+   "p99": 1.556,
+   "p99.9": 2.127
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Redblood, no polling",
+   "rounds": [
+    21713,
+    21670,
+    21626
+   ],
+   "other_cores": [
+    0.0,
+    0.06,
+    0.05
+   ],
+   "rps": 21669.66,
+   "p50": 0.039,
+   "p99": 0.071,
+   "p99.9": 0.087
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 1,
+   "server": "Redblood, no polling",
+   "rounds": [
+    85189,
+    85132,
+    92804
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 85189.16,
+   "p50": 0.255,
+   "p99": 0.583,
+   "p99.9": 0.959
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 16,
+   "server": "Redblood, no polling",
+   "rounds": [
+    1494767,
+    1378937,
+    1378020
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 1378937.25,
+   "p50": 0.279,
+   "p99": 0.695,
+   "p99.9": 1.047
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 128,
+   "server": "Redblood, no polling",
+   "rounds": [
+    4560146,
+    4958504,
+    5391634
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.07
+   ],
+   "rps": 4958503.5,
+   "p50": 0.951,
+   "p99": 1.999,
+   "p99.9": 2.631
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Redblood, no polling",
+   "rounds": [
+    21735,
+    21692,
+    21648
+   ],
+   "other_cores": [
+    0.04,
+    0.09,
+    0.05
+   ],
+   "rps": 21691.62,
+   "p50": 0.039,
+   "p99": 0.071,
+   "p99.9": 0.087
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 1,
+   "server": "Redblood, no polling",
+   "rounds": [
+    85121,
+    85036,
+    92665
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 85121.22,
+   "p50": 0.255,
+   "p99": 0.599,
+   "p99.9": 0.975
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 16,
+   "server": "Redblood, no polling",
+   "rounds": [
+    1494022,
+    1378253,
+    1377338
+   ],
+   "other_cores": [
+    0.38,
+    0.0,
+    0.06
+   ],
+   "rps": 1378253.38,
+   "p50": 0.271,
+   "p99": 0.719,
+   "p99.9": 1.031
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 128,
+   "server": "Redblood, no polling",
+   "rounds": [
+    4773266,
+    5199663,
+    4793824
+   ],
+   "other_cores": [
+    0.06,
+    0.0,
+    0.13
+   ],
+   "rps": 4793824.5,
+   "p50": 0.655,
+   "p99": 2.119,
+   "p99.9": 3.191
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Redblood, no polling",
+   "rounds": [
+    27071,
+    27188,
+    26072
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 27071.0,
+   "p50": 0.033,
+   "p99": 0.061,
+   "p99.9": 0.073
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 16,
+   "server": "Redblood, no polling",
+   "rounds": [
+    579932,
+    589840,
+    573815
+   ],
+   "other_cores": [
+    0.37,
+    0.0,
+    0.0
+   ],
+   "rps": 579932.0,
+   "p50": 0.055,
+   "p99": 0.078,
+   "p99.9": 0.106
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 64,
+   "server": "Redblood, no polling",
+   "rounds": [
+    1644231,
+    1606861,
+    1615090
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 1615090.0,
+   "p50": 0.077,
+   "p99": 0.109,
+   "p99.9": 0.15
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 1024,
+   "server": "Redblood, no polling",
+   "rounds": [
+    6566717,
+    6812284,
+    6730551
+   ],
+   "other_cores": [
+    0.0,
+    0.2,
+    0.21
+   ],
+   "rps": 6730551.0,
+   "p50": 0.281,
+   "p99": 0.41,
+   "p99.9": 0.608
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 4096,
+   "server": "Redblood, no polling",
+   "rounds": [
+    6863009,
+    7237576,
+    7102588
+   ],
+   "other_cores": [
+    0.27,
+    0.0,
+    0.27
+   ],
+   "rps": 7102588.0,
+   "p50": 1.031,
+   "p99": 1.636,
+   "p99.9": 2.226
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Redblood, no polling",
+   "rounds": [
+    28238,
+    27411,
+    28583
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 28238.0,
+   "p50": 0.032,
+   "p99": 0.058,
+   "p99.9": 0.071
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 2,
+   "pipeline": 64,
+   "server": "Redblood, no polling",
+   "rounds": [
+    1608091,
+    1632105,
+    1614821
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 1614821.0,
+   "p50": 0.078,
+   "p99": 0.109,
+   "p99.9": 0.151
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 2,
+   "pipeline": 4096,
+   "server": "Redblood, no polling",
+   "rounds": [
+    6872286,
+    7269560,
+    6726008
+   ],
+   "other_cores": [
+    0.11,
+    0.13,
+    0.05
+   ],
+   "rps": 6872286.0,
+   "p50": 1.169,
+   "p99": 1.572,
+   "p99.9": 2.105
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Garnet",
+   "rounds": [
+    15909,
+    14653,
+    15950
+   ],
+   "other_cores": [
+    0.0,
+    0.03,
+    0.2
+   ],
+   "rps": 15908.62,
+   "p50": 0.055,
+   "p99": 0.095,
+   "p99.9": 0.303
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 1,
+   "server": "Garnet",
+   "rounds": [
+    69656,
+    75905,
+    75829
+   ],
+   "other_cores": [
+    0.07,
+    0.0,
+    0.0
+   ],
+   "rps": 75829.17,
+   "p50": 0.311,
+   "p99": 0.815,
+   "p99.9": 1.927
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 16,
+   "server": "Garnet",
+   "rounds": [
+    958089,
+    957134,
+    956180
+   ],
+   "other_cores": [
+    0.29,
+    0.0,
+    0.0
+   ],
+   "rps": 957133.5,
+   "p50": 0.383,
+   "p99": 1.551,
+   "p99.9": 2.631
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 128,
+   "server": "Garnet",
+   "rounds": [
+    2895395,
+    3147177,
+    2901517
+   ],
+   "other_cores": [
+    0.33,
+    0.16,
+    0.0
+   ],
+   "rps": 2901517.0,
+   "p50": 1.799,
+   "p99": 3.615,
+   "p99.9": 4.639
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Garnet",
+   "rounds": [
+    15917,
+    14661,
+    15959
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.11
+   ],
+   "rps": 15916.83,
+   "p50": 0.063,
+   "p99": 0.095,
+   "p99.9": 0.119
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 1,
+   "server": "Garnet",
+   "rounds": [
+    69686,
+    75938,
+    75837
+   ],
+   "other_cores": [
+    0.0,
+    0.07,
+    0.0
+   ],
+   "rps": 75836.88,
+   "p50": 0.303,
+   "p99": 0.719,
+   "p99.9": 1.671
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 16,
+   "server": "Garnet",
+   "rounds": [
+    957704,
+    956750,
+    955796
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.19
+   ],
+   "rps": 956749.94,
+   "p50": 0.383,
+   "p99": 1.175,
+   "p99.9": 1.887
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 128,
+   "server": "Garnet",
+   "rounds": [
+    2894344,
+    3148345,
+    2903510
+   ],
+   "other_cores": [
+    0.0,
+    0.15,
+    0.0
+   ],
+   "rps": 2903510.5,
+   "p50": 1.847,
+   "p99": 3.343,
+   "p99.9": 4.383
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Garnet",
+   "rounds": [
+    21333,
+    21689,
+    21719
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 21689.0,
+   "p50": 0.045,
+   "p99": 0.07,
+   "p99.9": 0.102
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 16,
+   "server": "Garnet",
+   "rounds": [
+    601826,
+    588303,
+    585490
+   ],
+   "other_cores": [
+    0.02,
+    0.01,
+    0.03
+   ],
+   "rps": 588303.0,
+   "p50": 0.05,
+   "p99": 0.089,
+   "p99.9": 0.355
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 64,
+   "server": "Garnet",
+   "rounds": [
+    1584744,
+    1540003,
+    1585597
+   ],
+   "other_cores": [
+    0.0,
+    0.03,
+    0.0
+   ],
+   "rps": 1584744.0,
+   "p50": 0.076,
+   "p99": 0.123,
+   "p99.9": 0.208
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 1024,
+   "server": "Garnet",
+   "rounds": [
+    3834339,
+    3730716,
+    3754497
+   ],
+   "other_cores": [
+    0.51,
+    0.0,
+    0.0
+   ],
+   "rps": 3754497.0,
+   "p50": 0.524,
+   "p99": 0.668,
+   "p99.9": 1.031
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 4096,
+   "server": "Garnet",
+   "rounds": [
+    4174117,
+    4065974,
+    4121442
+   ],
+   "other_cores": [
+    0.0,
+    0.45,
+    0.45
+   ],
+   "rps": 4121442.0,
+   "p50": 1.914,
+   "p99": 2.515,
+   "p99.9": 3.49
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Garnet",
+   "rounds": [
+    21519,
+    21610,
+    21769
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 21610.0,
+   "p50": 0.045,
+   "p99": 0.069,
+   "p99.9": 0.097
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 2,
+   "pipeline": 64,
+   "server": "Garnet",
+   "rounds": [
+    1555946,
+    1495331,
+    1545323
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 1545323.0,
+   "p50": 0.079,
+   "p99": 0.125,
+   "p99.9": 0.19
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 2,
+   "pipeline": 4096,
+   "server": "Garnet",
+   "rounds": [
+    3884511,
+    3911975,
+    3833833
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 3884511.0,
+   "p50": 2.079,
+   "p99": 2.791,
+   "p99.9": 3.531
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Garnet, free threads",
+   "rounds": [
+    15925,
+    15887,
+    15855
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 15887.26,
+   "p50": 0.063,
+   "p99": 0.095,
+   "p99.9": 0.119
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 1,
+   "server": "Garnet, free threads",
+   "rounds": [
+    76677,
+    76524,
+    76447
+   ],
+   "other_cores": [
+    0.11,
+    0.0,
+    0.0
+   ],
+   "rps": 76523.95,
+   "p50": 0.327,
+   "p99": 1.327,
+   "p99.9": 2.935
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 16,
+   "server": "Garnet, free threads",
+   "rounds": [
+    958472,
+    957517,
+    956882
+   ],
+   "other_cores": [
+    0.0,
+    0.13,
+    0.13
+   ],
+   "rps": 957517.12,
+   "p50": 0.407,
+   "p99": 1.783,
+   "p99.9": 3.391
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 128,
+   "server": "Garnet, free threads",
+   "rounds": [
+    3419345,
+    3708622,
+    3414944
+   ],
+   "other_cores": [
+    0.29,
+    0.08,
+    0.0
+   ],
+   "rps": 3419345.0,
+   "p50": 1.119,
+   "p99": 3.927,
+   "p99.9": 5.767
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Garnet, free threads",
+   "rounds": [
+    15917,
+    15880,
+    15842
+   ],
+   "other_cores": [
+    0.23,
+    0.0,
+    0.0
+   ],
+   "rps": 15879.61,
+   "p50": 0.055,
+   "p99": 0.095,
+   "p99.9": 0.119
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 1,
+   "server": "Garnet, free threads",
+   "rounds": [
+    76616,
+    76565,
+    76513
+   ],
+   "other_cores": [
+    0.02,
+    0.0,
+    0.0
+   ],
+   "rps": 76564.62,
+   "p50": 0.319,
+   "p99": 1.351,
+   "p99.9": 2.383
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 16,
+   "server": "Garnet, free threads",
+   "rounds": [
+    957704,
+    1044012,
+    1042973
+   ],
+   "other_cores": [
+    0.05,
+    0.0,
+    0.14
+   ],
+   "rps": 1042973.0,
+   "p50": 0.399,
+   "p99": 1.551,
+   "p99.9": 3.231
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 128,
+   "server": "Garnet, free threads",
+   "rounds": [
+    3167004,
+    3163855,
+    3443971
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 3167004.0,
+   "p50": 1.135,
+   "p99": 3.863,
+   "p99.9": 5.575
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Garnet, free threads",
+   "rounds": [
+    21304,
+    21429,
+    21053
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 21304.0,
+   "p50": 0.045,
+   "p99": 0.072,
+   "p99.9": 0.097
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 16,
+   "server": "Garnet, free threads",
+   "rounds": [
+    541936,
+    552794,
+    513734
+   ],
+   "other_cores": [
+    0.23,
+    0.0,
+    0.28
+   ],
+   "rps": 541936.0,
+   "p50": 0.053,
+   "p99": 0.119,
+   "p99.9": 0.424
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 64,
+   "server": "Garnet, free threads",
+   "rounds": [
+    1476592,
+    1467408,
+    1451751
+   ],
+   "other_cores": [
+    0.22,
+    0.23,
+    0.25
+   ],
+   "rps": 1467408.0,
+   "p50": 0.08,
+   "p99": 0.15,
+   "p99.9": 0.674
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 1024,
+   "server": "Garnet, free threads",
+   "rounds": [
+    3662692,
+    3670942,
+    3645409
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 3662692.0,
+   "p50": 0.546,
+   "p99": 0.649,
+   "p99.9": 1.064
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 4096,
+   "server": "Garnet, free threads",
+   "rounds": [
+    4160574,
+    4040308,
+    3962080
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 4040308.0,
+   "p50": 1.93,
+   "p99": 2.715,
+   "p99.9": 3.719
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Garnet, free threads",
+   "rounds": [
+    21471,
+    21350,
+    21057
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 21350.0,
+   "p50": 0.045,
+   "p99": 0.073,
+   "p99.9": 0.098
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 2,
+   "pipeline": 64,
+   "server": "Garnet, free threads",
+   "rounds": [
+    1416746,
+    1431518,
+    1425527
+   ],
+   "other_cores": [
+    0.18,
+    0.22,
+    0.0
+   ],
+   "rps": 1425527.0,
+   "p50": 0.084,
+   "p99": 0.151,
+   "p99.9": 0.564
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 2,
+   "pipeline": 4096,
+   "server": "Garnet, free threads",
+   "rounds": [
+    3864192,
+    3851720,
+    3704209
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.43
+   ],
+   "rps": 3851720.0,
+   "p50": 2.086,
+   "p99": 3.141,
+   "p99.9": 3.692
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Valkey",
+   "rounds": [
+    19108,
+    19064,
+    19019
+   ],
+   "other_cores": [
+    0.0,
+    0.12,
+    0.12
+   ],
+   "rps": 19063.52,
+   "p50": 0.047,
+   "p99": 0.079,
+   "p99.9": 0.199
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 1,
+   "server": "Valkey",
+   "rounds": [
+    70937,
+    77162,
+    77059
+   ],
+   "other_cores": [
+    0.08,
+    0.0,
+    0.0
+   ],
+   "rps": 77058.92,
+   "p50": 0.567,
+   "p99": 1.319,
+   "p99.9": 3.127
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 16,
+   "server": "Valkey",
+   "rounds": [
+    918834,
+    918225,
+    917618
+   ],
+   "other_cores": [
+    0.05,
+    0.0,
+    0.0
+   ],
+   "rps": 918225.12,
+   "p50": 0.751,
+   "p99": 1.743,
+   "p99.9": 3.335
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "GET",
+   "clients": 50,
+   "pipeline": 128,
+   "server": "Valkey",
+   "rounds": [
+    1449551,
+    1575035,
+    1568244
+   ],
+   "other_cores": [
+    0.07,
+    0.15,
+    0.0
+   ],
+   "rps": 1568244.25,
+   "p50": 3.663,
+   "p99": 5.151,
+   "p99.9": 6.431
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Valkey",
+   "rounds": [
+    17375,
+    18913,
+    17426
+   ],
+   "other_cores": [
+    0.0,
+    0.02,
+    0.0
+   ],
+   "rps": 17425.68,
+   "p50": 0.047,
+   "p99": 0.079,
+   "p99.9": 0.135
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 1,
+   "server": "Valkey",
+   "rounds": [
+    69600,
+    75872,
+    75847
+   ],
+   "other_cores": [
+    0.02,
+    0.1,
+    0.25
+   ],
+   "rps": 75846.72,
+   "p50": 0.575,
+   "p99": 1.175,
+   "p99.9": 3.223
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 16,
+   "server": "Valkey",
+   "rounds": [
+    726526,
+    726044,
+    725564
+   ],
+   "other_cores": [
+    0.02,
+    0.0,
+    0.0
+   ],
+   "rps": 726043.94,
+   "p50": 0.879,
+   "p99": 1.535,
+   "p99.9": 3.303
+  },
+  {
+   "tool": "redis-benchmark",
+   "op": "SET",
+   "clients": 50,
+   "pipeline": 128,
+   "server": "Valkey",
+   "rounds": [
+    1136032,
+    1047688,
+    1137592
+   ],
+   "other_cores": [
+    0.09,
+    0.07,
+    0.0
+   ],
+   "rps": 1136031.88,
+   "p50": 5.319,
+   "p99": 7.991,
+   "p99.9": 8.703
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Valkey",
+   "rounds": [
+    23557,
+    23200,
+    23616
+   ],
+   "other_cores": [
+    0.0,
+    0.19,
+    0.0
+   ],
+   "rps": 23557.0,
+   "p50": 0.041,
+   "p99": 0.065,
+   "p99.9": 0.093
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 16,
+   "server": "Valkey",
+   "rounds": [
+    489692,
+    496171,
+    502938
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 496171.0,
+   "p50": 0.062,
+   "p99": 0.088,
+   "p99.9": 0.162
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 64,
+   "server": "Valkey",
+   "rounds": [
+    992227,
+    993990,
+    959532
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rps": 992227.0,
+   "p50": 0.123,
+   "p99": 0.175,
+   "p99.9": 0.249
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 1024,
+   "server": "Valkey",
+   "rounds": [
+    1351554,
+    1448666,
+    1563091
+   ],
+   "other_cores": [
+    0.02,
+    0.01,
+    0.03
+   ],
+   "rps": 1448666.0,
+   "p50": 1.449,
+   "p99": 2.165,
+   "p99.9": 2.342
+  },
+  {
+   "tool": "client.c",
+   "op": "GET",
+   "clients": 2,
+   "pipeline": 4096,
+   "server": "Valkey",
+   "rounds": [
+    1444957,
+    1430037,
+    1395424
+   ],
+   "other_cores": [
+    0.03,
+    0.02,
+    0.02
+   ],
+   "rps": 1430037.0,
+   "p50": 5.582,
+   "p99": 7.134,
+   "p99.9": 8.381
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 1,
+   "pipeline": 1,
+   "server": "Valkey",
+   "rounds": [
+    22560,
+    22934,
+    22893
+   ],
+   "other_cores": [
+    0.18,
+    0.0,
+    0.17
+   ],
+   "rps": 22893.0,
+   "p50": 0.042,
+   "p99": 0.066,
+   "p99.9": 0.09
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 2,
+   "pipeline": 64,
+   "server": "Valkey",
+   "rounds": [
+    754779,
+    773310,
+    761297
+   ],
+   "other_cores": [
+    0.0,
+    0.0,
+    0.01
+   ],
+   "rps": 761297.0,
+   "p50": 0.16,
+   "p99": 0.24,
+   "p99.9": 0.288
+  },
+  {
+   "tool": "client.c",
+   "op": "SET",
+   "clients": 2,
+   "pipeline": 4096,
+   "server": "Valkey",
+   "rounds": [
+    997236,
+    977704,
+    952200
+   ],
+   "other_cores": [
+    0.02,
+    0.03,
+    0.01
+   ],
+   "rps": 977704.0,
+   "p50": 8.185,
+   "p99": 11.745,
+   "p99.9": 12.166
+  }
+ ]
+}

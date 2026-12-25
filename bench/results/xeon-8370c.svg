@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="1200" height="675" fill="#ffffff"/>
+<text x="48" y="58" font-size="28" font-weight="600" fill="#191919">Requests per second by batch size</text>
+<text x="48" y="86" font-size="16" fill="#666666">Higher is better; each panel has its own scale. Median of 3 rounds, 64-byte values. Batches use 2 clients. Garnet: the faster of two setups.</text>
+<text x="48" y="136" font-size="17" font-weight="600" fill="#191919">GET, one at a time</text>
+<text x="48" y="179" font-size="15" fill="#191919">Redblood</text>
+<path d="M122.0 162 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
+<text x="249.0" y="179" font-size="15" font-weight="600" fill="#191919">58K</text>
+<text x="48" y="231" font-size="15" fill="#191919">Garnet</text>
+<path d="M122.0 214 h64.3 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-64.3 z" fill="#f47230"/>
+<text x="197.3" y="231" font-size="15" font-weight="600" fill="#191919">33K</text>
+<text x="48" y="283" font-size="15" fill="#191919">Valkey</text>
+<path d="M122.0 266 h60.9 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-60.9 z" fill="#00b894"/>
+<text x="193.9" y="283" font-size="15" font-weight="600" fill="#191919">31K</text>
+<line x1="122.0" x2="122.0" y1="154" y2="298" stroke="#d9d9d9"/>
+<text x="332" y="136" font-size="17" font-weight="600" fill="#191919">GET, batches of 16</text>
+<text x="332" y="179" font-size="15" fill="#191919">Redblood</text>
+<path d="M406.0 162 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
+<text x="533.0" y="179" font-size="15" font-weight="600" fill="#191919">1.1M</text>
+<text x="332" y="231" font-size="15" fill="#191919">Garnet</text>
+<path d="M406.0 214 h90.2 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-90.2 z" fill="#f47230"/>
+<text x="507.2" y="231" font-size="15" font-weight="600" fill="#191919">876K</text>
+<text x="332" y="283" font-size="15" fill="#191919">Valkey</text>
+<path d="M406.0 266 h55.5 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-55.5 z" fill="#00b894"/>
+<text x="472.5" y="283" font-size="15" font-weight="600" fill="#191919">553K</text>
+<line x1="406.0" x2="406.0" y1="154" y2="298" stroke="#d9d9d9"/>
+<text x="616" y="136" font-size="17" font-weight="600" fill="#191919">GET, batches of 64</text>
+<text x="616" y="179" font-size="15" fill="#191919">Redblood</text>
+<path d="M690.0 162 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
+<text x="817.0" y="179" font-size="15" font-weight="600" fill="#191919">2.2M</text>
+<text x="616" y="231" font-size="15" fill="#191919">Garnet</text>
+<path d="M690.0 214 h107.3 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-107.3 z" fill="#f47230"/>
+<text x="808.3" y="231" font-size="15" font-weight="600" fill="#191919">2.1M</text>
+<text x="616" y="283" font-size="15" fill="#191919">Valkey</text>
+<path d="M690.0 266 h47.8 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-47.8 z" fill="#00b894"/>
+<text x="748.8" y="283" font-size="15" font-weight="600" fill="#191919">970K</text>
+<line x1="690.0" x2="690.0" y1="154" y2="298" stroke="#d9d9d9"/>
+<text x="900" y="136" font-size="17" font-weight="600" fill="#191919">GET, batches of 1,024</text>
+<text x="900" y="179" font-size="15" fill="#191919">Redblood</text>
+<path d="M974.0 162 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
+<text x="1101.0" y="179" font-size="15" font-weight="600" fill="#191919">7.5M</text>
+<text x="900" y="231" font-size="15" fill="#191919">Garnet</text>
+<path d="M974.0 214 h60.7 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-60.7 z" fill="#f47230"/>
+<text x="1045.7" y="231" font-size="15" font-weight="600" fill="#191919">4.0M</text>
+<text x="900" y="283" font-size="15" fill="#191919">Valkey</text>
+<path d="M974.0 266 h16.5 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-16.5 z" fill="#00b894"/>
+<text x="1001.5" y="283" font-size="15" font-weight="600" fill="#191919">1.3M</text>
+<line x1="974.0" x2="974.0" y1="154" y2="298" stroke="#d9d9d9"/>
+<text x="48" y="386" font-size="17" font-weight="600" fill="#191919">GET, batches of 4,096</text>
+<text x="48" y="429" font-size="15" fill="#191919">Redblood</text>
+<path d="M122.0 412 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
+<text x="249.0" y="429" font-size="15" font-weight="600" fill="#191919">8.6M</text>
+<text x="48" y="481" font-size="15" fill="#191919">Garnet</text>
+<path d="M122.0 464 h55.1 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-55.1 z" fill="#f47230"/>
+<text x="188.1" y="481" font-size="15" font-weight="600" fill="#191919">4.2M</text>
+<text x="48" y="533" font-size="15" fill="#191919">Valkey</text>
+<path d="M122.0 516 h13.8 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-13.8 z" fill="#00b894"/>
+<text x="146.8" y="533" font-size="15" font-weight="600" fill="#191919">1.3M</text>
+<line x1="122.0" x2="122.0" y1="404" y2="548" stroke="#d9d9d9"/>
+<text x="332" y="386" font-size="17" font-weight="600" fill="#191919">SET, one at a time</text>
+<text x="332" y="429" font-size="15" fill="#191919">Redblood</text>
+<path d="M406.0 412 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
+<text x="533.0" y="429" font-size="15" font-weight="600" fill="#191919">57K</text>
+<text x="332" y="481" font-size="15" fill="#191919">Garnet</text>
+<path d="M406.0 464 h65.8 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-65.8 z" fill="#f47230"/>
+<text x="482.8" y="481" font-size="15" font-weight="600" fill="#191919">33K</text>
+<text x="332" y="533" font-size="15" fill="#191919">Valkey</text>
+<path d="M406.0 516 h59.8 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-59.8 z" fill="#00b894"/>
+<text x="476.8" y="533" font-size="15" font-weight="600" fill="#191919">30K</text>
+<line x1="406.0" x2="406.0" y1="404" y2="548" stroke="#d9d9d9"/>
+<text x="616" y="386" font-size="17" font-weight="600" fill="#191919">SET, batches of 64</text>
+<text x="616" y="429" font-size="15" fill="#191919">Redblood</text>
+<path d="M690.0 412 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
+<text x="817.0" y="429" font-size="15" font-weight="600" fill="#191919">2.3M</text>
+<text x="616" y="481" font-size="15" fill="#191919">Garnet</text>
+<path d="M690.0 464 h102.3 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-102.3 z" fill="#f47230"/>
+<text x="803.3" y="481" font-size="15" font-weight="600" fill="#191919">2.0M</text>
+<text x="616" y="533" font-size="15" fill="#191919">Valkey</text>
+<path d="M690.0 516 h36.2 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-36.2 z" fill="#00b894"/>
+<text x="737.2" y="533" font-size="15" font-weight="600" fill="#191919">768K</text>
+<line x1="690.0" x2="690.0" y1="404" y2="548" stroke="#d9d9d9"/>
+<text x="900" y="386" font-size="17" font-weight="600" fill="#191919">SET, batches of 4,096</text>
+<text x="900" y="429" font-size="15" fill="#191919">Redblood</text>
+<path d="M974.0 412 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
+<text x="1101.0" y="429" font-size="15" font-weight="600" fill="#191919">7.5M</text>
+<text x="900" y="481" font-size="15" fill="#191919">Garnet</text>
+<path d="M974.0 464 h58.9 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-58.9 z" fill="#f47230"/>
+<text x="1043.9" y="481" font-size="15" font-weight="600" fill="#191919">4.0M</text>
+<text x="900" y="533" font-size="15" fill="#191919">Valkey</text>
+<path d="M974.0 516 h10.6 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-10.6 z" fill="#00b894"/>
+<text x="995.6" y="533" font-size="15" font-weight="600" fill="#191919">916K</text>
+<line x1="974.0" x2="974.0" y1="404" y2="548" stroke="#d9d9d9"/>
+<text x="48" y="649" font-size="14" fill="#666666">Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz, 4 cores shared by server and client, 2 server threads, no persistence. 2026-12-25. Reproduce: python3 bench/run.py</text></svg>

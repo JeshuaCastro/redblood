@@ -5,89 +5,89 @@
 <text x="48" y="136" font-size="17" font-weight="600" fill="#191919">GET, one at a time</text>
 <text x="48" y="179" font-size="15" fill="#191919">Redblood</text>
 <path d="M122.0 162 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
-<text x="249.0" y="179" font-size="15" font-weight="600" fill="#191919">38K</text>
+<text x="249.0" y="179" font-size="15" font-weight="600" fill="#191919">54K</text>
 <text x="48" y="231" font-size="15" fill="#191919">Garnet</text>
-<path d="M122.0 214 h95.1 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-95.1 z" fill="#f47230"/>
-<text x="228.1" y="231" font-size="15" font-weight="600" fill="#191919">31K</text>
+<path d="M122.0 214 h65.1 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-65.1 z" fill="#f47230"/>
+<text x="198.1" y="231" font-size="15" font-weight="600" fill="#191919">31K</text>
 <text x="48" y="283" font-size="15" fill="#191919">Valkey</text>
-<path d="M122.0 266 h113.9 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-113.9 z" fill="#00b894"/>
-<text x="246.9" y="283" font-size="15" font-weight="600" fill="#191919">37K</text>
+<path d="M122.0 266 h80.5 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-80.5 z" fill="#00b894"/>
+<text x="213.5" y="283" font-size="15" font-weight="600" fill="#191919">38K</text>
 <line x1="122.0" x2="122.0" y1="154" y2="298" stroke="#d9d9d9"/>
 <text x="332" y="136" font-size="17" font-weight="600" fill="#191919">GET, batches of 16</text>
 <text x="332" y="179" font-size="15" fill="#191919">Redblood</text>
 <path d="M406.0 162 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
-<text x="533.0" y="179" font-size="15" font-weight="600" fill="#191919">834K</text>
+<text x="533.0" y="179" font-size="15" font-weight="600" fill="#191919">1.1M</text>
 <text x="332" y="231" font-size="15" fill="#191919">Garnet</text>
-<path d="M406.0 214 h98.6 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-98.6 z" fill="#f47230"/>
-<text x="515.6" y="231" font-size="15" font-weight="600" fill="#191919">712K</text>
+<path d="M406.0 214 h70.3 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-70.3 z" fill="#f47230"/>
+<text x="487.3" y="231" font-size="15" font-weight="600" fill="#191919">711K</text>
 <text x="332" y="283" font-size="15" fill="#191919">Valkey</text>
-<path d="M406.0 266 h100.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-100.0 z" fill="#00b894"/>
-<text x="517.0" y="283" font-size="15" font-weight="600" fill="#191919">723K</text>
+<path d="M406.0 266 h76.3 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-76.3 z" fill="#00b894"/>
+<text x="493.3" y="283" font-size="15" font-weight="600" fill="#191919">768K</text>
 <line x1="406.0" x2="406.0" y1="154" y2="298" stroke="#d9d9d9"/>
 <text x="616" y="136" font-size="17" font-weight="600" fill="#191919">GET, batches of 64</text>
 <text x="616" y="179" font-size="15" fill="#191919">Redblood</text>
 <path d="M690.0 162 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
-<text x="817.0" y="179" font-size="15" font-weight="600" fill="#191919">2.0M</text>
+<text x="817.0" y="179" font-size="15" font-weight="600" fill="#191919">2.3M</text>
 <text x="616" y="231" font-size="15" fill="#191919">Garnet</text>
-<path d="M690.0 214 h97.8 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-97.8 z" fill="#f47230"/>
-<text x="798.8" y="231" font-size="15" font-weight="600" fill="#191919">1.7M</text>
+<path d="M690.0 214 h84.8 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-84.8 z" fill="#f47230"/>
+<text x="785.8" y="231" font-size="15" font-weight="600" fill="#191919">1.7M</text>
 <text x="616" y="283" font-size="15" fill="#191919">Valkey</text>
-<path d="M690.0 266 h84.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-84.0 z" fill="#00b894"/>
-<text x="785.0" y="283" font-size="15" font-weight="600" fill="#191919">1.4M</text>
+<path d="M690.0 266 h71.2 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-71.2 z" fill="#00b894"/>
+<text x="772.2" y="283" font-size="15" font-weight="600" fill="#191919">1.5M</text>
 <line x1="690.0" x2="690.0" y1="154" y2="298" stroke="#d9d9d9"/>
 <text x="900" y="136" font-size="17" font-weight="600" fill="#191919">GET, batches of 1,024</text>
 <text x="900" y="179" font-size="15" fill="#191919">Redblood</text>
 <path d="M974.0 162 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
-<text x="1101.0" y="179" font-size="15" font-weight="600" fill="#191919">5.2M</text>
+<text x="1101.0" y="179" font-size="15" font-weight="600" fill="#191919">7.5M</text>
 <text x="900" y="231" font-size="15" fill="#191919">Garnet</text>
-<path d="M974.0 214 h72.8 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-72.8 z" fill="#f47230"/>
-<text x="1057.8" y="231" font-size="15" font-weight="600" fill="#191919">3.3M</text>
+<path d="M974.0 214 h48.6 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-48.6 z" fill="#f47230"/>
+<text x="1033.6" y="231" font-size="15" font-weight="600" fill="#191919">3.3M</text>
 <text x="900" y="283" font-size="15" fill="#191919">Valkey</text>
-<path d="M974.0 266 h41.7 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-41.7 z" fill="#00b894"/>
-<text x="1026.7" y="283" font-size="15" font-weight="600" fill="#191919">2.0M</text>
+<path d="M974.0 266 h28.9 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-28.9 z" fill="#00b894"/>
+<text x="1013.9" y="283" font-size="15" font-weight="600" fill="#191919">2.1M</text>
 <line x1="974.0" x2="974.0" y1="154" y2="298" stroke="#d9d9d9"/>
 <text x="48" y="386" font-size="17" font-weight="600" fill="#191919">GET, batches of 4,096</text>
 <text x="48" y="429" font-size="15" fill="#191919">Redblood</text>
 <path d="M122.0 412 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
-<text x="249.0" y="429" font-size="15" font-weight="600" fill="#191919">5.5M</text>
+<text x="249.0" y="429" font-size="15" font-weight="600" fill="#191919">9.2M</text>
 <text x="48" y="481" font-size="15" fill="#191919">Garnet</text>
-<path d="M122.0 464 h72.7 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-72.7 z" fill="#f47230"/>
-<text x="205.7" y="481" font-size="15" font-weight="600" fill="#191919">3.5M</text>
+<path d="M122.0 464 h42.7 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-42.7 z" fill="#f47230"/>
+<text x="175.7" y="481" font-size="15" font-weight="600" fill="#191919">3.6M</text>
 <text x="48" y="533" font-size="15" fill="#191919">Valkey</text>
-<path d="M122.0 516 h36.5 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-36.5 z" fill="#00b894"/>
-<text x="169.5" y="533" font-size="15" font-weight="600" fill="#191919">1.9M</text>
+<path d="M122.0 516 h20.8 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-20.8 z" fill="#00b894"/>
+<text x="153.8" y="533" font-size="15" font-weight="600" fill="#191919">1.9M</text>
 <line x1="122.0" x2="122.0" y1="404" y2="548" stroke="#d9d9d9"/>
 <text x="332" y="386" font-size="17" font-weight="600" fill="#191919">SET, one at a time</text>
 <text x="332" y="429" font-size="15" fill="#191919">Redblood</text>
 <path d="M406.0 412 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
-<text x="533.0" y="429" font-size="15" font-weight="600" fill="#191919">38K</text>
+<text x="533.0" y="429" font-size="15" font-weight="600" fill="#191919">55K</text>
 <text x="332" y="481" font-size="15" fill="#191919">Garnet</text>
-<path d="M406.0 464 h94.5 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-94.5 z" fill="#f47230"/>
-<text x="511.5" y="481" font-size="15" font-weight="600" fill="#191919">31K</text>
+<path d="M406.0 464 h63.1 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-63.1 z" fill="#f47230"/>
+<text x="480.1" y="481" font-size="15" font-weight="600" fill="#191919">31K</text>
 <text x="332" y="533" font-size="15" fill="#191919">Valkey</text>
-<path d="M406.0 516 h110.4 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-110.4 z" fill="#00b894"/>
-<text x="527.4" y="533" font-size="15" font-weight="600" fill="#191919">37K</text>
+<path d="M406.0 516 h77.5 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-77.5 z" fill="#00b894"/>
+<text x="494.5" y="533" font-size="15" font-weight="600" fill="#191919">37K</text>
 <line x1="406.0" x2="406.0" y1="404" y2="548" stroke="#d9d9d9"/>
 <text x="616" y="386" font-size="17" font-weight="600" fill="#191919">SET, batches of 64</text>
 <text x="616" y="429" font-size="15" fill="#191919">Redblood</text>
 <path d="M690.0 412 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
-<text x="817.0" y="429" font-size="15" font-weight="600" fill="#191919">2.0M</text>
+<text x="817.0" y="429" font-size="15" font-weight="600" fill="#191919">2.4M</text>
 <text x="616" y="481" font-size="15" fill="#191919">Garnet</text>
-<path d="M690.0 464 h99.4 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-99.4 z" fill="#f47230"/>
-<text x="800.4" y="481" font-size="15" font-weight="600" fill="#191919">1.7M</text>
+<path d="M690.0 464 h82.2 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-82.2 z" fill="#f47230"/>
+<text x="783.2" y="481" font-size="15" font-weight="600" fill="#191919">1.8M</text>
 <text x="616" y="533" font-size="15" fill="#191919">Valkey</text>
-<path d="M690.0 516 h60.5 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-60.5 z" fill="#00b894"/>
-<text x="761.5" y="533" font-size="15" font-weight="600" fill="#191919">1.1M</text>
+<path d="M690.0 516 h51.3 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-51.3 z" fill="#00b894"/>
+<text x="752.3" y="533" font-size="15" font-weight="600" fill="#191919">1.1M</text>
 <line x1="690.0" x2="690.0" y1="404" y2="548" stroke="#d9d9d9"/>
 <text x="900" y="386" font-size="17" font-weight="600" fill="#191919">SET, batches of 4,096</text>
 <text x="900" y="429" font-size="15" fill="#191919">Redblood</text>
 <path d="M974.0 412 h116.0 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-116.0 z" fill="#257de0"/>
-<text x="1101.0" y="429" font-size="15" font-weight="600" fill="#191919">5.4M</text>
+<text x="1101.0" y="429" font-size="15" font-weight="600" fill="#191919">8.3M</text>
 <text x="900" y="481" font-size="15" fill="#191919">Garnet</text>
-<path d="M974.0 464 h73.9 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-73.9 z" fill="#f47230"/>
-<text x="1058.9" y="481" font-size="15" font-weight="600" fill="#191919">3.5M</text>
+<path d="M974.0 464 h46.8 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-46.8 z" fill="#f47230"/>
+<text x="1031.8" y="481" font-size="15" font-weight="600" fill="#191919">3.5M</text>
 <text x="900" y="533" font-size="15" fill="#191919">Valkey</text>
-<path d="M974.0 516 h24.4 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-24.4 z" fill="#00b894"/>
-<text x="1009.4" y="533" font-size="15" font-weight="600" fill="#191919">1.3M</text>
+<path d="M974.0 516 h14.7 a4 4 0 0 1 4 4 v16 a4 4 0 0 1 -4 4 h-14.7 z" fill="#00b894"/>
+<text x="999.7" y="533" font-size="15" font-weight="600" fill="#191919">1.3M</text>
 <line x1="974.0" x2="974.0" y1="404" y2="548" stroke="#d9d9d9"/>
 <text x="48" y="649" font-size="14" fill="#666666">Neoverse-N2, 4 cores shared by server and client, 2 server threads, no persistence. 2026-12-25. Reproduce: python3 bench/run.py</text></svg>
