@@ -101,7 +101,7 @@ def servers(a):
         out["Garnet"] = free + ["--minthreads", str(a.threads), "--maxthreads", str(a.threads)]
         out["Garnet, free threads"] = free
         if a.tune_garnet:                           # only Garnet, set up in different ways
-            return {"Garnet": out["Garnet"], "Garnet, free threads": free, "Garnet, 512m index": out["Garnet"] + ["--index", "512m"],
+            return {"Garnet": out["Garnet"], "Garnet, free threads": free, "Garnet, 512m index": ["512m" if x == "128m" else x for x in out["Garnet"]],
                     "Garnet, all defaults": [g, "--bind", "127.0.0.1"]}
     v = shutil.which("valkey-server") or shutil.which("redis-server")
     if v:

@@ -1,5 +1,7 @@
 # Redblood
 
+[![Test](https://github.com/JeshuaCastro/redblood/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/JeshuaCastro/redblood/actions/workflows/test.yml)
+
 A Redis-compatible in-memory server written from scratch in [Blood](https://github.com/anomalyco/blood). It speaks RESP2, runs one event loop per core over 64 lock-striped shards, and can persist to an append-only log or a snapshot. There is no garbage collector, no `std.Unsafe`, and no dependency outside Blood's standard library.
 
 > [!WARNING]
@@ -8,7 +10,7 @@ A Redis-compatible in-memory server written from scratch in [Blood](https://gith
 
 ## Build and run
 
-Redblood is pinned to **Blood 0.0.22** (`toolchain` in [`package.blood`](package.blood)). Developed and tested on macOS on Apple silicon; Linux is untested.
+Redblood is pinned to **Blood 0.0.22** (`toolchain` in [`package.blood`](package.blood)). Developed on macOS on Apple silicon. CI builds and tests it on Linux, x86-64 and arm64.
 
 ```sh
 blood check && blood test
@@ -17,7 +19,7 @@ blood build redblood.main --opt 3 --lto full -o redblood
 redis-cli -p 6379 SET hello world
 ```
 
-`./redblood --help` lists every option.
+`./redblood --help` lists every option. `--busy-poll 200` cuts the latency of a client that sends one command at a time on Linux, at the cost of a CPU core per active worker.
 
 ## Which commands work
 
@@ -70,23 +72,55 @@ python3 tests/test_vs_valkey.py        # needs valkey-server or redis-server
 
 ## Benchmarks
 
-[`bench/run.py`](bench/run.py) runs Redblood, [Microsoft Garnet](https://github.com/microsoft/garnet) and Valkey (or Redis) one after another on the same machine with `redis-benchmark`, and reports requests per second, p50, p99 and p99.9 latency, and memory. It takes about six minutes. [`bench/chart.py`](bench/chart.py) draws the result.
+[`bench/run.py`](bench/run.py) runs Redblood, [Microsoft Garnet](https://github.com/microsoft/garnet) 2.2.15 and Valkey 9.2.2 in turns on the same machine. These results are from GitHub's 4-core Linux machines, 2 server threads each, 1,000,000 keys of 64 bytes, no persistence, median of three rounds.
+
+With default settings, across 16 workloads on two CPU types, Redblood was **more than 5% faster than Garnet in 24 of 32 tests, within 5% in 6, and slower in 2**. Its p99.9 latency was lower in 31 of 32. With one client sending one command at a time, `--busy-poll 200` made it **1.5 to 2.1 times as fast as Garnet**.
+
+![Requests per second by batch size on x86-64](bench/results/linux-x86_64.svg)
+
+Requests per second, relative to each server (above 1.00x means Redblood is faster):
+
+| Workload | x86-64: vs Garnet | with busy poll | vs Valkey | arm64: vs Garnet | with busy poll | vs Valkey |
+| :-- | --: | --: | --: | --: | --: | --: |
+| **redis-benchmark** | | | | | | |
+| GET, 1 client, one at a time | 1.25x | 2.04x | 1.18x | 1.22x | 1.53x | 1.10x |
+| GET, 50 clients, one at a time | 1.12x | 1.36x | 1.13x | 2.03x | 2.03x | 1.40x |
+| GET, 50 clients, batches of 16 | 1.39x | 1.34x | 1.58x | 1.82x | 1.82x | 1.46x |
+| GET, 50 clients, batches of 128 | 0.89x | 0.88x | 1.99x | 0.97x | 1.02x | 1.43x |
+| SET, 1 client, one at a time | 1.25x | 2.04x | 1.14x | 1.29x | 1.77x | 1.09x |
+| SET, 50 clients, one at a time | 1.12x | 1.36x | 1.13x | 1.75x | 1.91x | 1.29x |
+| SET, 50 clients, batches of 16 | 1.27x | 1.28x | 1.81x | 1.61x | 1.61x | 1.33x |
+| SET, 50 clients, batches of 128 | 0.93x | 0.91x | 2.63x | 1.01x | 0.93x | 2.52x |
+| **client.c** | | | | | | |
+| GET, 1 client, one at a time | 1.31x | 2.10x | 1.19x | 1.21x | 1.79x | 1.02x |
+| GET, 2 clients, batches of 16 | 0.97x | 1.38x | 1.16x | 1.17x | 1.56x | 1.15x |
+| GET, 2 clients, batches of 64 | 1.00x | 1.22x | 1.61x | 1.18x | 1.42x | 1.36x |
+| GET, 2 clients, batches of 1,024 | 1.33x | 1.33x | 3.09x | 1.56x | 1.53x | 2.63x |
+| GET, 2 clients, batches of 4,096 | 1.22x | 1.23x | 3.31x | 1.56x | 1.55x | 2.96x |
+| SET, 1 client, one at a time | 1.24x | 2.10x | 1.17x | 1.22x | 1.79x | 1.05x |
+| SET, 2 clients, batches of 64 | 1.03x | 1.30x | 2.02x | 1.16x | 1.41x | 1.86x |
+| SET, 2 clients, batches of 4,096 | 1.05x | 1.04x | 3.96x | 1.54x | 1.51x | 4.22x |
+
+| Memory with 1,000,000 keys of 64 bytes | Empty | Loaded |
+| :-- | --: | --: |
+| Redblood | 4 MiB | 149 MiB |
+| Garnet | 74 MiB | 309 MiB |
+| Valkey | 9 MiB | 122 MiB |
+
+Read these with care:
+
+- **Garnet ran in two setups**, limited to 2 threads and unlimited. Every ratio uses whichever was faster in that test. Other settings made no difference to its speed.
+- **Garnet wins with 50 clients sending batches of 128** on x86-64.
+- **The CPU matters.** The table comes from an AMD EPYC 7763 and an Arm Neoverse-N2. An earlier run landed on an Intel Xeon 6975P-C, and there Redblood without busy polling reached only 0.79x to 0.88x of Garnet with 2 clients and batches of 16 or 64.
+- **Client and server share one small virtual machine.** Nothing here shows how either server behaves over a real network or on many cores.
+- **Garnet and Valkey do far more**: clustering, replication, TLS, scripting. Some of Redblood's speed comes from not having them.
+- `redis-benchmark` needs more CPU than the servers once commands are batched, which hides differences. [`bench/client.c`](bench/client.c) is lighter and checks every byte of every reply. Its latencies are for a whole batch.
+
+Full results with p50, p99 and p99.9: [x86-64](bench/results/linux-x86_64.md), [arm64](bench/results/linux-arm64.md). To repeat them, fork the repository and run the Benchmark workflow, or on your own machine:
 
 ```sh
-GARNET=/path/to/GarnetServer python3 bench/run.py && python3 bench/chart.py
+GARNET=/path/to/GarnetServer python3 bench/run.py --busy-poll 200
 ```
-
-**There are no published speed results yet.** The only full run so far was on a laptop on battery with other work running, and its rounds varied by up to 41%, so it isn't worth quoting. The script now refuses to run on battery and repeats measurements that other programs disturbed. Results will go here after a clean run.
-
-Memory doesn't depend on that. Resident memory with 1,000,000 string keys of 64 bytes (Redblood 0.1.0, Garnet `178f0aa`, Valkey 9.2.2, median of three starts):
-
-| Server | Empty | Loaded |
-| :-- | --: | --: |
-| Redblood | 5 MiB | 159 MiB |
-| Garnet (`--memory 4g --index 512m`) | 87 MiB | 703 MiB |
-| Valkey | 8 MiB | 137 MiB |
-
-Garnet reserves its index up front, so much of its figure is that setting rather than cost per key.
 
 ## Layout
 
