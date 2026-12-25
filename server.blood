@@ -9,6 +9,8 @@ pub struct Config {
     pub rdb_path: Option<str> = Option.None,
     pub fsync: redblood.aof.FsyncPolicy = redblood.aof.FsyncPolicy.EverySec,
     pub max_memory: u64 = 0u64,
+    /// How long a worker keeps checking its sockets after traffic before it sleeps. 0 sleeps at once.
+    pub busy_poll_ns: u64 = 0u64,
     pub eviction_policy: redblood.store.EvictionPolicy = redblood.store.EvictionPolicy.NoEviction,
     pub requirepass: Option<str> = Option.None,
 }
@@ -1225,13 +1227,19 @@ fn sharded_worker_loop(
         }
     }
 
+    let last_traffic_ns: u64 = 0u64
     while load_shutdown(shutdown) == SHUTDOWN_NONE {
         events.clear()
+        // Waking a sleeping thread costs more than serving a small request, so with --busy-poll a
+        // worker that just had traffic checks again without sleeping. Idle workers always sleep.
+        let spinning = cfg.busy_poll_ns > 0u64 && std.sys.Clock.now() - last_traffic_ns < cfg.busy_poll_ns
         let _ = try {
-            std.sys.Poll.wait(mut mp, mut events, Option.Some(100000000u64))?
+            std.sys.Poll.wait(mut mp, mut events, Option.Some(if spinning { 0u64 } else { 100000000u64 }))?
         } catch {
             std.sys.IoError { .. } => 0u64
         }
+        if spinning && events.is_empty() { continue }
+        if cfg.busy_poll_ns > 0u64 && !events.is_empty() { last_traffic_ns = std.sys.Clock.now() }
 
         if load_shutdown(shutdown) != SHUTDOWN_NONE {
             break
