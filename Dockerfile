@@ -1,8 +1,7 @@
-# Runtime image for a Linux build of ./redblood made beforehand with:
+# Runtime image for a ./redblood built beforehand on Ubuntu 24.04 (CI does this) with:
 #   blood build redblood.main --opt 3 --lto full -o redblood
-# This file has not been tested. The server has no TLS, so publish the port on a trusted network only,
-# and pass --requirepass.
-FROM debian:bookworm-slim
+# The server has no TLS, so publish the port on a trusted network only, and pass --requirepass.
+FROM ubuntu:24.04
 WORKDIR /var/lib/redblood
 COPY redblood /usr/local/bin/redblood
 EXPOSE 6379

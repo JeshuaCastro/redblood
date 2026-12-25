@@ -24,3 +24,9 @@ jobs:
       - run: blood test
       - run: python3 tests/test_regressions.py
       - run: python3 tests/test_vs_valkey.py 100000
+      - name: The Docker image starts and answers
+        run: |
+          docker build -q -t redblood .
+          docker run -d --rm --name rb -p 6399:6379 redblood
+          for i in 1 2 3 4 5; do valkey-cli -p 6399 SET hello world && break; sleep 1; done
+          test "$(valkey-cli -p 6399 GET hello)" = world
