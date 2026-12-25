@@ -6,7 +6,7 @@ on:
     inputs:
       args:
         description: Options for bench/run.py
-        default: --busy-poll 200
+        default: --no-poll
   push:
     branches: [bench, tune]
 permissions:
@@ -17,6 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        run: [1, 2]          # GitHub hands out different CPUs
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -33,7 +34,7 @@ jobs:
       - run: blood build redblood.main --opt 3 --lto full -o redblood
       - name: Run
         env:
-          ARGS: ${{ inputs.args || (github.ref_name == 'tune' && '--tune-garnet') || '--busy-poll 200' }}
+          ARGS: ${{ inputs.args || (github.ref_name == 'tune' && '--tune-garnet') || '--no-poll' }}
         run: |
           g=$(find "$HOME/tools/garnet" -path '*net10.0*' -name GarnetServer -type f | head -1)
           [ -n "$g" ] || { find "$HOME/tools/garnet" -maxdepth 3; exit 1; }
@@ -44,5 +45,5 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: results-${{ matrix.os }}
+          name: results-${{ matrix.os }}-${{ matrix.run }}
           path: bench/results/

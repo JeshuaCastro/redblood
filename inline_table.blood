@@ -657,6 +657,31 @@ pub fn InlineSegBucket4.fast_get_resp(
 
 // ==================== LEAN SLICE-BASED 1..32-WAY PIPELINED KERNELS ====================
 
+/// Reads the first bytes of every long record a batch is about to use. Values too long for a bucket
+/// live in `chunks`, and loading them here lets the CPU wait for all of them at once, not in turn.
+@inline
+@overflow(wrap)
+fn warm_long_records(t: InlineSegBucket4, slab_ids: [u64], abs_bs: [u64], masks: [u32], count: u64) {
+    if count < 2u64 { return }
+    let acc: u8 = 0u8
+    for j in 0..count {
+        let m = masks[j]
+        if m != 0u32 {
+            let so = swar_lane(m) * REC_STRIDE
+            let bv = t.slabs[slab_ids[j]].view_of()
+            let ab = abs_bs[j]
+            if bv[ab].recs[so] == REC_OVERFLOW {
+                let off = redblood.compact_table.slot_off(read_overflow_slot(bv[ab].recs, so))
+                let cv = t.chunks[off >> CHUNK_SHIFT].view_of()
+                let co = off & CHUNK_MASK
+                acc = acc ^ cv[co]
+                if co + 64u64 < cv.len() { acc = acc ^ cv[co + 64u64] }
+            }
+        }
+    }
+    let _ = acc.black_box()
+}
+
 /// Unified lean slice-based 1..32-way pipelined 1-DRAM-MISS TCP batch GET!
 /// Zero `[u64; 32]` stack copies, `@cold` fallback keeps hot loop tiny in L1I!
 @inline(never)
@@ -694,6 +719,7 @@ pub fn InlineSegBucket4.get_batch_pipelined_tcp(
         abs_bs[j] = ab
         masks[j] = swar_eq4(t.slabs[slab_i][ab].ctrl, h2_tag(h))
     }
+    warm_long_records(t, slab_ids, abs_bs, masks, count)
 
     // Stage 2: All `count` cache lines are hot in L1! Verify key inline & emit RESP2!
     let roffs = [0u64; 32]
@@ -767,6 +793,7 @@ pub fn InlineSegBucket4.set_batch_pipelined_tcp(
         abs_bs[j] = ab
         masks[j] = swar_eq4(t.slabs[slab_i][ab].ctrl, h2_tag(h))
     }
+    warm_long_records(t, slab_ids, abs_bs, masks, count)
 
     let old_sum: u64 = 0u64
     let new_sum: u64 = 0u64
@@ -840,6 +867,7 @@ pub fn InlineSegBucket4.exec_mixed_batch_pipelined_tcp(
         abs_bs[j] = ab
         masks[j] = swar_eq4(t.slabs[slab_i][ab].ctrl, h2_tag(h))
     }
+    warm_long_records(t, slab_ids, abs_bs, masks, count)
 
     let roffs = [0u64; 32]
     let rlens = [0u64; 32]

@@ -3,7 +3,7 @@
 
     python3 tests/test_regressions.py [name-substring]
 """
-import os, resource, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import os, random, resource, signal, socket, struct, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rbtest import BIN, Client, ReplyError, Server, enc
 
@@ -286,6 +286,45 @@ def test_maxmemory_bounds_real_memory():
 def test_a_limit_too_small_to_split_is_refused():
     p = subprocess.run([BIN, "--port", "1", "--maxmemory", "2kb"], capture_output=True, text=True, timeout=5)
     assert p.returncode == 2 and "at least 1mb" in p.stderr, p
+
+
+def test_batches_from_many_clients_at_once():
+    """Batches that are ready together run as one, and each client must get its own replies back."""
+    r = random.Random(7)
+    with Server("--workers", 1) as sv:
+        cs = [sv.client() for _ in range(24)]
+        model = [{} for _ in cs]
+        for c in cs:
+            assert c("PING") == "PONG"                                   # the worker has all of them
+        for _ in range(150):
+            jobs = []
+            for i, m in enumerate(model):
+                kind, wire, want = r.choice(["get", "set", "mixed", "other"]), [], []
+                for _ in range(r.choice([0, 3, 8, 16, 60, 128])):
+                    k = f"c{i}:{r.randrange(40)}" + "k" * r.choice([0, 0, 30, 100])
+                    op = {"mixed": r.choice(["get", "set"]), "other": r.choice(["get", "set", "append", "del"])}.get(kind, kind)
+                    v = chr(97 + r.randrange(26)) * r.choice([0, 1, 9, 20, 64, 99, 100, 700])
+                    if op == "get":
+                        wire.append(enc("GET", k)); want.append(m[k].encode() if k in m else None)
+                    elif op == "set":
+                        wire.append(enc("SET", k, v)); want.append("OK"); m[k] = v
+                    elif op == "append":
+                        wire.append(enc("APPEND", k, v)); m[k] = m.get(k, "") + v; want.append(len(m[k]))
+                    else:
+                        wire.append(enc("DEL", k)); want.append(int(m.pop(k, None) is not None))
+                b = b"".join(wire)
+                jobs.append((b, r.choice([len(b), len(b), r.randrange(len(b) + 1)]), want))
+            sv.p.send_signal(signal.SIGSTOP)
+            for c, (b, cut, _) in zip(cs, jobs):
+                c.s.sendall(b[:cut])
+            sv.p.send_signal(signal.SIGCONT)
+            for c, (b, cut, _) in zip(cs, jobs):
+                c.s.sendall(b[cut:])
+            for i, (c, (_, _, want)) in enumerate(zip(cs, jobs)):
+                for n, w in enumerate(want):
+                    got = c.read()
+                    assert got == w, (i, n, len(want), str(got)[:60], str(w)[:60])
+        assert cs[0]("DBSIZE") == sum(map(len, model))
 
 
 def test_busy_polling_stops_when_traffic_does():

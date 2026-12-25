@@ -10,7 +10,7 @@ Usage: redblood [options]
   --unix PATH                 also listen on a Unix domain socket
   --workers, -w N|auto        event-loop threads, 1 to 64 (default 1)
   --busy-poll MICROS          after traffic, check for more this long before sleeping: lower latency
-                              for a core per active worker (default 0, at most 1000000)
+                              for more CPU (default 50 if workers use up to half the CPUs, else 0)
   --aof PATH                  append-only log; replayed at startup
   --fsync always|everysec|no  when to sync the log (default everysec)
   --rdb PATH                  snapshot file; loaded only when there is no log
@@ -191,7 +191,7 @@ fn parse_args(args: [str]) -> Option<redblood.server.Config> needs { std.sys.Std
                 std.Malformed { .. } | std.Overflow => Option.None<u64>
             }
             match parsed {
-                .Some(us) if us <= 1000000u64 => cfg.busy_poll_ns = us * 1000u64,
+                .Some(us) if us <= 1000000u64 => cfg.busy_poll_ns = Option.Some(us * 1000u64),
                 _ => {
                     std.sys.Stdio.eprintln("redblood: --busy-poll must be 0 to 1000000 microseconds")
                     return Option.None
@@ -254,6 +254,8 @@ fn parse_args(args: [str]) -> Option<redblood.server.Config> needs { std.sys.Std
             return Option.None
         }
     }
+    // Spinning workers must leave at least half the CPUs free.
+    if cfg.busy_poll_ns.is_none() && cfg.workers * 2u64 <= std.tasks.Tasks.width() { cfg.busy_poll_ns = Option.Some(50000u64) }
     Option.Some(move cfg)
 }
 

@@ -92,8 +92,8 @@ def servers(a):
     rb = os.path.join(ROOT, "redblood")
     if os.path.exists(rb):
         out["Redblood"] = [rb, "--workers", str(a.threads)]
-        if a.busy_poll:
-            out["Redblood, busy poll"] = out["Redblood"] + ["--busy-poll", str(a.busy_poll)]
+        if a.no_poll:
+            out["Redblood, no polling"] = out["Redblood"] + ["--busy-poll", "0"]
     g = os.environ.get("GARNET") or shutil.which("GarnetServer")
     if g:
         # Neither is always faster: the limit helps Garnet with few clients and hurts it with many.
@@ -180,7 +180,7 @@ def main():
     ap.add_argument("--size", type=int, default=64, help="value size in bytes")
     ap.add_argument("--threads", type=int, default=max(1, ncpu // 2), help="server threads")
     ap.add_argument("--client-threads", type=int, default=max(1, ncpu // 2))
-    ap.add_argument("--busy-poll", type=int, default=0, help="also run Redblood with this --busy-poll")
+    ap.add_argument("--no-poll", action="store_true", help="also run Redblood with --busy-poll 0")
     ap.add_argument("--tune-garnet", action="store_true", help="compare ways to set up Garnet, to pick its best")
     ap.add_argument("--max-other", type=float, default=1.0, help="CPU cores other programs may use before a run is repeated")
     ap.add_argument("--out", default=os.path.join(ROOT, "bench", "results"))

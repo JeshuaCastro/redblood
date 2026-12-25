@@ -70,6 +70,13 @@ pub struct BatchScratch {
     pub p_sid: Vec<u8>,
     pub p_op: Vec<u8>,
     pub shard_offset: u64,
+    /// The batch being built by `soa_parse`: its size, and whether it is all GET or all SET.
+    pub cnt: u64,
+    pub all_get: bool,
+    pub all_set: bool,
+    /// Where each connection's commands end, and after `soa_run` where its replies end in `out`.
+    pub cut_cmd: Vec<u64>,
+    pub cut_out: Vec<u64>,
 }
 
 pub fn BatchScratch.new() -> BatchScratch {
@@ -100,6 +107,11 @@ pub fn BatchScratch.new() -> BatchScratch {
         p_sid: Vec.with_capacity<u8>(4096u64),
         p_op: Vec.with_capacity<u8>(4096u64),
         shard_offset: 0u64,
+        cnt: 0u64,
+        all_get: true,
+        all_set: true,
+        cut_cmd: Vec.with_capacity<u64>(64u64),
+        cut_out: Vec.with_capacity<u64>(64u64),
     }
 }
 
@@ -910,12 +922,41 @@ fn write_oks(count: u64, mut out: std.bytes.Bytes) {
         rem = rem - 1u64
     }
 }
+/// Fewer commands than this go through the general path.
+pub const SOA_MIN_CMDS: u64 = 8u64
+/// No run of `SOA_MIN_CMDS` commands is shorter than this.
+pub const SOA_MIN_BYTES: u64 = 160u64
+/// Below this, one connection's batch has too few commands per shard to be worth sorting by shard.
+pub const SOA_ALONE_MIN_BYTES: u64 = 800u64
+
+pub fn BatchScratch.soa_begin(mut sc: BatchScratch) {
+    for b in 0..NUM_SHARDS { sc.counts[b] = 0u64 }
+    sc.cnt = 0u64
+    sc.all_get = true
+    sc.all_set = true
+    sc.cut_cmd.clear()
+}
+
+/// Turns the command positions in `cut_cmd` into positions in `out`.
+fn BatchScratch.mark_cuts(mut sc: BatchScratch, out_base: u64) {
+    sc.cut_out.clear()
+    let k: u64 = 0u64
+    let at = out_base
+    for ci in 0..sc.cut_cmd.len() {
+        while k < sc.cut_cmd[ci] {
+            at = at + sc.reply_len[k]
+            k = k + 1u64
+        }
+        sc.cut_out.push(at)
+    }
+}
+
 
 /// FUSED ZERO-ALLOC SOA PARSE + HISTOGRAM + EXECUTE PIPELINE (V6.4)!
 /// Parses contiguous uppercase `*2\r\n$3\r\nGET\r\n$` & `*3\r\n$3\r\nSET\r\n$` directly into
 /// high-water-mark SoA arrays while accumulating `sc.counts[0..63]` on the fly — eliminating
 /// the 192 KiB `ParsedFrame` array, `buf_grow_val` inside parse, and 3 redundant 4096-item scans!
-/// Returns total bytes consumed (0 if < 24 fast commands so normal path handles small/generic runs).
+/// Returns total bytes consumed (0 below `SOA_MIN_CMDS` commands, so normal path handles small/generic runs).
 @inline(never)
 @overflow(wrap)
 pub fn ShardedStore.try_exec_fast_soa_batch(
@@ -926,19 +967,26 @@ pub fn ShardedStore.try_exec_fast_soa_batch(
     mut out: std.bytes.Bytes,
     mut sc: BatchScratch,
 ) -> u64 {
-    let n = rx.len()
+    sc.soa_begin()
+    let pos = s.soa_parse(rx, start_pos, rx.len(), mut sc)
+    if sc.cnt < SOA_MIN_CMDS || !s.soa_run(rx, now, mut out, mut sc) { return 0u64 }
+    pos - start_pos
+}
+
+/// Adds the plain GETs and SETs at the start of `rx[start_pos..end]` to the batch and answers where
+/// they stop. Positions refer to `rx`, so every part of one batch must come from the same buffer.
+@inline(never)
+@overflow(wrap)
+pub fn ShardedStore.soa_parse(s: ShardedStore, rx: [u8], start_pos: u64, end: u64, mut sc: BatchScratch) -> u64 {
+    let n = end
     let seed = s.seed
     let pos = start_pos
-    let max_cmds = (n - pos) / 18u64 + 16u64
+    let max_cmds = sc.cnt + (n - pos) / 18u64 + 16u64
     sc.ensure_parse_len(max_cmds)
 
-    for b in 0..NUM_SHARDS {
-        sc.counts[b] = 0u64
-    }
-
-    let cnt: u64 = 0u64
-    let all_get = true
-    let all_set = true
+    let cnt = sc.cnt
+    let all_get = sc.all_get
+    let all_set = sc.all_set
 
     while pos + 16u64 <= n && cnt < sc.p_ks.len() {
         let w0 = std.bytes.load_u64_le(rx, pos)
@@ -1029,10 +1077,21 @@ pub fn ShardedStore.try_exec_fast_soa_batch(
             break
         }
     }
+    sc.cnt = cnt
+    sc.all_get = all_get
+    sc.all_set = all_set
+    pos
+}
 
-    if cnt < 24u64 {
-        return 0u64
-    }
+/// Runs the batch and appends its replies to `out` in order. Answers false, having written nothing and
+/// changed nothing, if the replies would pass `REPLY_LIMIT`.
+@inline(never)
+@overflow(wrap)
+pub fn ShardedStore.soa_run(s: ShardedStore, rx: [u8], now: u64, mut out: std.bytes.Bytes, mut sc: BatchScratch) -> bool {
+    let cnt = sc.cnt
+    let all_get = sc.all_get
+    let all_set = sc.all_set
+    let out_base = out.len()
 
     let sh_view = s.shards.view_linear()
     let acc: u64 = 0u64
@@ -1096,7 +1155,7 @@ pub fn ShardedStore.try_exec_fast_soa_batch(
                 }
                 // Nothing has reached `out` yet and GETs can run again, so hand the run to the
                 // general path, which can stop at the limit.
-                if too_big { return 0u64 }
+                if too_big { return false }
             }
         }
         let rview = sc.reply_buf.view_of()
@@ -1108,7 +1167,8 @@ pub fn ShardedStore.try_exec_fast_soa_batch(
                 w.push_bytes(rview[ro..ro + rl_v[k]])
             }
         }
-        return pos - start_pos
+        sc.mark_cuts(out_base)
+        return true
     }
 
     let now_sec = now / 1000u64
@@ -1173,7 +1233,9 @@ pub fn ShardedStore.try_exec_fast_soa_batch(
             for _ in 0..ok_count { redblood.resp.write_ok(mut out) }
             for _ in 0..oom_count { redblood.resp.write_error("OOM command not allowed when used memory > 'maxmemory'", mut out) }
         }
-        return pos - start_pos
+        sc.cut_out.clear()
+        for c in sc.cut_cmd { sc.cut_out.push(out_base + c * 5u64) }        // "+OK\r\n"
+        return true
     }
 
     // Mixed GET + SET SoA execution (100% causal RAW/WAR/WAW exact!)
@@ -1257,7 +1319,8 @@ pub fn ShardedStore.try_exec_fast_soa_batch(
             w.push_bytes(rview[ro..ro + rl_v[k]])
         }
     }
-    pos - start_pos
+    sc.mark_cuts(out_base)
+    true
 }
 
 /// Zero-`sret` vectorized RESP2 batch scanner: scans contiguous uppercase `*2\r\n$3\r\nGET\r\n$`
