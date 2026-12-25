@@ -3,8 +3,12 @@ name: Benchmark
 # Run it from the Actions tab, or by pushing to the `bench` branch. Results are in the run summary.
 on:
   workflow_dispatch:
+    inputs:
+      args:
+        description: Options for bench/run.py
+        default: --busy-poll 200
   push:
-    branches: [bench]
+    branches: [bench, tune]
 permissions:
   contents: read
 jobs:
@@ -28,11 +32,13 @@ jobs:
           lscpu | grep -E 'Model name|^CPU\(s\)'
       - run: blood build redblood.main --opt 3 --lto full -o redblood
       - name: Run
+        env:
+          ARGS: ${{ inputs.args || (github.ref_name == 'tune' && '--tune-garnet') || '--busy-poll 200' }}
         run: |
           g=$(find "$HOME/tools/garnet" -path '*net10.0*' -name GarnetServer -type f | head -1)
           [ -n "$g" ] || { find "$HOME/tools/garnet" -maxdepth 3; exit 1; }
           chmod +x "$g"
-          GARNET=$g GARNET_VERSION=2.2.15 python3 bench/run.py --seconds 3 --busy-poll 200
+          GARNET=$g GARNET_VERSION=2.2.15 python3 bench/run.py --seconds 3 $ARGS
       - if: always()
         run: cat bench/results/latest.md >> "$GITHUB_STEP_SUMMARY"
       - if: always()

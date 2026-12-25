@@ -1,6 +1,7 @@
 name: Test
 on:
   push:
+    branches-ignore: [bench, tune]
   pull_request:
 permissions:
   contents: read

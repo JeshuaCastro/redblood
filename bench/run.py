@@ -97,6 +97,12 @@ def servers(a):
     if g:
         out["Garnet"] = [g, "--bind", "127.0.0.1", "--no-obj", "--memory", "4g", "--index", "512m",
                          "--minthreads", str(a.threads), "--maxthreads", str(a.threads)]
+        if a.tune_garnet:                           # only Garnet, set up in different ways
+            t = ["--minthreads", str(a.threads), "--maxthreads", str(a.threads)]
+            base = [g, "--bind", "127.0.0.1", "--no-obj"]
+            return {"Garnet": out["Garnet"], "Garnet, 128m index": base + ["--memory", "4g", "--index", "128m"] + t,
+                    "Garnet, 128m index, free threads": base + ["--memory", "4g", "--index", "128m"],
+                    "Garnet, all defaults": [g, "--bind", "127.0.0.1"]}
     v = shutil.which("valkey-server") or shutil.which("redis-server")
     if v:
         out["Valkey" if "alkey" in sh(v, "--version") else "Redis"] = [
@@ -175,6 +181,7 @@ def main():
     ap.add_argument("--threads", type=int, default=max(1, ncpu // 2), help="server threads")
     ap.add_argument("--client-threads", type=int, default=max(1, ncpu // 2))
     ap.add_argument("--busy-poll", type=int, default=0, help="also run Redblood with this --busy-poll")
+    ap.add_argument("--tune-garnet", action="store_true", help="compare ways to set up Garnet, to pick its best")
     ap.add_argument("--max-other", type=float, default=1.0, help="CPU cores other programs may use before a run is repeated")
     ap.add_argument("--out", default=os.path.join(ROOT, "bench", "results"))
     ap.add_argument("--anyway", action="store_true", help="run even on battery power")
@@ -196,7 +203,7 @@ def main():
             try:
                 def record(key, res):
                     runs.setdefault(key, []).append(res)
-                    print(f"round {r + 1} {name:19} {key[0]:15} {key[1].upper()} c={key[2]:<3} P={key[3]:<4} {res['rps']:>12,.0f}/s  p99 {res['p99']:.3f} ms  others {res['other_cores']} cores", flush=True)
+                    print(f"round {r + 1} {name:32} {key[0]:15} {key[1].upper()} c={key[2]:<3} P={key[3]:<4} {res['rps']:>12,.0f}/s  p99 {res['p99']:.3f} ms  others {res['other_cores']} cores", flush=True)
                 for op in ("get", "set"):
                     for clients, pipeline, guess in CASES:
                         key = ("redis-benchmark", op, clients, pipeline, name)
