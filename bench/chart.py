@@ -20,7 +20,7 @@ def main():
     path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "results", "latest.json")
     d = json.load(open(path))
     env = d["env"]
-    rows = [r for r in d["results"] if r["tool"] == "client.c" and r["server"] in COLOR]
+    rows = [r for r in d["results"] if r["tool"] == "client.c" and (r["server"] in COLOR or r["server"].startswith("Garnet"))]
     names = [n for n in COLOR if any(r["server"] == n for r in rows)]
     cases = list(dict.fromkeys((r["op"], r["clients"], r["pipeline"]) for r in rows))
     clients = max(c for _, c, _ in cases)
@@ -28,12 +28,16 @@ def main():
          f'<rect width="{W}" height="{H}" fill="#ffffff"/>',
          f'<text x="{PAD}" y="58" font-size="28" font-weight="600" fill="#191919">Requests per second by batch size</text>',
          f'<text x="{PAD}" y="86" font-size="16" fill="#666666">Higher is better; each panel has its own scale. Median of {env["args"]["rounds"]} rounds, {env["args"]["size"]}-byte values. '
-         f'Batches use {clients} client{"s" * (clients > 1)}.</text>']
+         f'Batches use {clients} client{"s" * (clients > 1)}. Garnet: the faster of two setups.</text>']
     gap, label = 32, 74
     pw = (W - 2 * PAD - gap * (COLS - 1)) / COLS
     for i, (op, c, p) in enumerate(cases):
         x, y = PAD + (i % COLS) * (pw + gap), 136 + (i // COLS) * 250
-        rps = {r["server"]: r["rps"] for r in rows if (r["op"], r["clients"], r["pipeline"]) == (op, c, p)}
+        rps = {}
+        for q in rows:
+            if (q["op"], q["clients"], q["pipeline"]) == (op, c, p):
+                n = q["server"].split(",")[0]
+                rps[n] = max(rps.get(n, 0), q["rps"])
         room = pw - label - 58
         o.append(f'<text x="{x:.0f}" y="{y}" font-size="17" font-weight="600" fill="#191919">{op}, {"one at a time" if p == 1 else f"batches of {p:,}"}</text>')
         for j, n in enumerate(names):

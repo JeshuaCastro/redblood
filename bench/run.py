@@ -11,7 +11,8 @@ byte of every reply.
 Needs a C compiler, a built ./redblood, plus valkey-server or redis-server (which bring redis-benchmark).
 For Garnet, set GARNET to the GarnetServer binary (and DOTNET_ROOT if .NET is not in its default place).
 
-One server runs at a time, with persistence off and the same number of threads. The order rotates
+One server runs at a time, with persistence off and the same number of threads. Garnet also runs with as
+many threads as it likes, and "vs Garnet" compares with whichever of the two was faster in that workload. The order rotates
 each round and the table reports medians. redis-benchmark notices the end of a multi-threaded run on a
 250 ms timer, so each run is sized to last --seconds; at 4 s that rounding is at most about 6%. If
 other programs used more than --max-other CPU cores during a run, it is repeated (up to 4 times); the
@@ -95,13 +96,12 @@ def servers(a):
             out["Redblood, busy poll"] = out["Redblood"] + ["--busy-poll", str(a.busy_poll)]
     g = os.environ.get("GARNET") or shutil.which("GarnetServer")
     if g:
-        out["Garnet"] = [g, "--bind", "127.0.0.1", "--no-obj", "--memory", "4g", "--index", "512m",
-                         "--minthreads", str(a.threads), "--maxthreads", str(a.threads)]
+        # Neither is always faster: the limit helps Garnet with few clients and hurts it with many.
+        free = [g, "--bind", "127.0.0.1", "--no-obj", "--memory", "4g", "--index", "128m"]
+        out["Garnet"] = free + ["--minthreads", str(a.threads), "--maxthreads", str(a.threads)]
+        out["Garnet, free threads"] = free
         if a.tune_garnet:                           # only Garnet, set up in different ways
-            t = ["--minthreads", str(a.threads), "--maxthreads", str(a.threads)]
-            base = [g, "--bind", "127.0.0.1", "--no-obj"]
-            return {"Garnet": out["Garnet"], "Garnet, 128m index": base + ["--memory", "4g", "--index", "128m"] + t,
-                    "Garnet, 128m index, free threads": base + ["--memory", "4g", "--index", "128m"],
+            return {"Garnet": out["Garnet"], "Garnet, free threads": free, "Garnet, 512m index": out["Garnet"] + ["--index", "512m"],
                     "Garnet, all defaults": [g, "--bind", "127.0.0.1"]}
     v = shutil.which("valkey-server") or shutil.which("redis-server")
     if v:
@@ -235,7 +235,7 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     json.dump({"env": env, "memory": memory, "results": rows}, open(os.path.join(a.out, "latest.json"), "w"), indent=1)
 
-    ratio = lambda x: x["rps"] / next(y["rps"] for y in rows if y["server"] == "Garnet" and all(y[k] == x[k] for k in ("tool", "op", "clients", "pipeline")))
+    ratio = lambda x: x["rps"] / max(y["rps"] for y in rows if y["server"].startswith("Garnet") and all(y[k] == x[k] for k in ("tool", "op", "clients", "pipeline")))
     vs = "Garnet" in names
     md = []
     for t, cases in (("redis-benchmark", [(op, c, p) for op in ("GET", "SET") for c, p, _ in CASES]),

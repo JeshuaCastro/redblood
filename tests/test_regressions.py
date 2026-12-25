@@ -288,6 +288,20 @@ def test_a_limit_too_small_to_split_is_refused():
     assert p.returncode == 2 and "at least 1mb" in p.stderr, p
 
 
+def test_busy_polling_stops_when_traffic_does():
+    with Server("--workers", 2, "--busy-poll", 1000) as sv:
+        c = sv.client()
+        for i in range(2000):
+            assert c("SET", "k", i) == "OK" and c("GET", "k") == str(i).encode()
+        cpu = lambda: sum(float(x) * m for x, m in zip(reversed(subprocess.run(
+            ["ps", "-o", "time=", "-p", str(sv.p.pid)], capture_output=True, text=True).stdout.strip().split(":")), (1, 60, 3600)))
+        time.sleep(0.2)
+        before = cpu()
+        time.sleep(3)
+        assert cpu() - before <= 1, "an idle server kept spinning"      # Linux ps counts whole seconds
+        assert c("GET", "k") == b"1999"
+
+
 def _run(name):
     t = time.time()
     try:
