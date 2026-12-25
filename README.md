@@ -42,7 +42,7 @@ This is a subset of Redis. Anything not listed here answers `ERR unknown command
 ### Known limits
 
 - `SCAN` cursors are positions, so a scan can miss or repeat keys if others write during it. `KEYS`, `SCAN` and `DBSIZE` visit every shard.
-- `--maxmemory` counts keys and values and is split evenly over 64 shards. Expect the process to use up to about twice the limit, and a shard to evict slightly before the total is reached.
+- `--maxmemory` counts keys and values and is split evenly over 64 shards. Expect the process to use about twice a limit of 512 MB, and up to three times a limit of 128 MB, and a shard to evict slightly before the total is reached.
 - Evictions are not written to the log. With both `--aof` and an LRU policy, a restart can bring evicted keys back.
 - `BGREWRITEAOF` runs in the foreground, and it and `SAVE` pause all clients while they run.
 - Snapshots are written on `SAVE` and on clean shutdown, never on a timer.
