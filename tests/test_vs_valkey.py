@@ -106,8 +106,8 @@ def norm(cmd, v):
         if cmd[0] == "HGETALL":
             return sorted(zip(v[::2], v[1::2]))
         return sorted(v) if cmd[0] in UNORDERED else [norm(cmd, x) for x in v]
-    if isinstance(v, bytes) and re.fullmatch(rb"-?(\d+\.\d+|\d{20,})", v):
-        return float(f"{float(v):.14g}")            # INCRBYFLOAT: Valkey prints more digits than an f64 holds
+    if isinstance(v, bytes) and re.fullmatch(rb"-?(\d+\.\d+|\d{20,})" if cmd[0] != "INCRBYFLOAT" else rb"-?\d+(\.\d+)?", v):
+        return float(f"{float(v):.14g}")            # Valkey computes INCRBYFLOAT in 80 or 128 bits on Linux
     if cmd[0] in ("EXPIRE", "PEXPIRE") and {"GT", "LT"} & set(cmd[3:]) and v in (0, 1):
         return "0 or 1"                             # depends on the millisecond; see test_expire_gt_and_lt
     if cmd[0] in ("PTTL", "TTL") and isinstance(v, int) and v > 0:

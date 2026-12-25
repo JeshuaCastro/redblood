@@ -45,6 +45,7 @@ This is a subset of Redis. Anything not listed here answers `ERR unknown command
 - `BGREWRITEAOF` runs in the foreground, and it and `SAVE` pause all clients while they run.
 - Snapshots are written on `SAVE` and on clean shutdown, never on a timer.
 - `LRANGE`-style commands on very large collections build the whole reply in memory.
+- `INCRBYFLOAT` uses 64-bit floats. Valkey on Linux uses 80 or 128 bits, so results can differ from about the 16th digit.
 - Hashes, sets, lists and sorted sets are plain containers without Redis's compact encodings.
 
 ## How it is tested
