@@ -1,0 +1,401 @@
+namespace redblood.sync_bench
+
+// ============================================================================
+// TRACK 3 EMPIRICAL A/B EXPERIMENT:
+//   Engine A: Lock-Striped 64-Shard Mutexes (`ShardedStore`)
+//   Engine B: Thread-Per-Core Shared-Nothing (Dedicated Core-Owned Partitions +
+//             Lock-Free Channel Request/Reply Routing — 0 Storage Mutexes!)
+// Measures exact throughput & per-batch latency across P=1, P=16, P=64, P=512!
+// ============================================================================
+
+@overflow(wrap)
+fn rng_next(mut s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+fn fmt_key9(mut dst: Vec<u8>, idx: u64) {
+    dst.clear()
+    dst.push(107u8)
+    dst.push(58u8)
+    let d: u64 = 1000000u64
+    for _ in 0..7u64 {
+        dst.push((48u64 + (idx / d) % 10u64).to_u8())
+        d = d / 10u64
+    }
+}
+
+fn fmt_val16(mut dst: Vec<u8>, idx: u64) {
+    dst.clear()
+    dst.push(118u8)
+    dst.push(58u8)
+    for _ in 0..7u64 { dst.push(48u8) }
+    let d: u64 = 1000000u64
+    for _ in 0..7u64 {
+        dst.push((48u64 + (idx / d) % 10u64).to_u8())
+        d = d / 10u64
+    }
+}
+
+/// Request batch sent from a client worker to a dedicated shared-nothing core owner.
+struct ShardBatchReq {
+    pub keys: Vec<u64>,
+    pub hashes: Vec<u64>,
+    pub reply_sink: std.sync.Sink<u64>,
+}
+
+/// Router worker init packet (avoids moving linear Vec into fork closure).
+linear struct RouterInit {
+    pub cid: u64,
+    pub sinks: Vec<std.sync.Sink<ShardBatchReq>>,
+}
+
+/// Shared-nothing partition owner init packet.
+linear struct OwnerInit {
+    pub owner_id: u64,
+    pub num_owners: u64,
+    pub n_keys: u64,
+    pub rx: std.sync.Channel<ShardBatchReq>,
+}
+
+fn run_owner_loop(move init: OwnerInit) {
+    let OwnerInit { owner_id, num_owners, n_keys, rx } = move init
+    let tbl = redblood.compact_table.PackedArenaSwiss.new()
+    let kbuf = Vec.with_capacity<u8>(16u64)
+    let vbuf = Vec.with_capacity<u8>(24u64)
+    for i in 0..n_keys {
+        fmt_key9(mut kbuf, i)
+        let kh = redblood.compact.hash_key_bytes(kbuf)
+        if (std.hash.mix64(kh) % num_owners) == owner_id {
+            fmt_val16(mut vbuf, i)
+            tbl.set(kbuf, kh, vbuf, 1u64)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(16384u64)
+    while true {
+        let got = try {
+            Option.Some(rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed => Option.None<ShardBatchReq>
+        }
+        match move got {
+            .None => break,
+            .Some(req) => {
+                let ShardBatchReq { keys, hashes, reply_sink } = move req
+                out.clear()
+                let hits: u64 = 0u64
+                for j in 0..keys.len() {
+                    fmt_key9(mut kbuf, keys[j])
+                    if tbl.get_write_resp(kbuf, hashes[j], mut out) {
+                        hits = hits + 1u64
+                    }
+                }
+                let _ = reply_sink.send(hits)
+                std.sync.Sink.release(move reply_sink)
+            },
+        }
+    }
+    std.sync.Channel.close_drain(move rx) { move r =>
+        let ShardBatchReq { reply_sink, .. } = move r
+        std.sync.Sink.release(move reply_sink)
+    }
+}
+
+fn run_mutex_client(move st_local: redblood.shard.ShardedStore, cid: u64, p_depth: u64, batches: u64, n_keys: u64) -> u64 {
+    defer st_local.release()
+    let sh_view = st_local.shards.view_linear()
+    let rng = 0x9e3779b97f4a7c15u64 ^ ((cid + 1u64).wrapping_mul(0xbf58476d1ce4e5b9u64))
+    let kbuf = Vec.with_capacity<u8>(16u64)
+    let out = std.bytes.Bytes.with_capacity(p_depth * 32u64)
+    let hits: u64 = 0u64
+    if p_depth < 24u64 {
+        for _ in 0..batches {
+            out.clear()
+            for _ in 0..p_depth {
+                let idx = rng_next(mut rng) % n_keys
+                fmt_key9(mut kbuf, idx)
+                let kh = redblood.compact.hash_key_bytes(kbuf)
+                let sid = redblood.shard.shard_for_hash(kh)
+                std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                    st.exec_fast_get_hoisted(kbuf, kh, 0u64, false, mut out)
+                }
+                hits = hits + 1u64
+            }
+        }
+    } else {
+        let counts = Vec.with_capacity<u64>(64u64)
+        let offsets = Vec.with_capacity<u64>(64u64)
+        for _ in 0..64u64 { counts.push(0u64); offsets.push(0u64) }
+        let b_keys = Vec.with_capacity<u64>(p_depth)
+        let b_hash = Vec.with_capacity<u64>(p_depth)
+        let b_sid = Vec.with_capacity<u64>(p_depth)
+        let order = Vec.with_capacity<u64>(p_depth)
+        for _ in 0..p_depth { b_keys.push(0u64); b_hash.push(0u64); b_sid.push(0u64); order.push(0u64) }
+        for _ in 0..batches {
+            out.clear()
+            for b in 0..64u64 { counts[b] = 0u64 }
+            for j in 0..p_depth {
+                let idx = rng_next(mut rng) % n_keys
+                fmt_key9(mut kbuf, idx)
+                let kh = redblood.compact.hash_key_bytes(kbuf)
+                let sid = redblood.shard.shard_for_hash(kh)
+                b_keys[j] = idx
+                b_hash[j] = kh
+                b_sid[j] = sid
+                counts[sid] = counts[sid] + 1u64
+            }
+            let acc: u64 = 0u64
+            for b in 0..64u64 { offsets[b] = acc; acc = acc + counts[b] }
+            for j in 0..p_depth {
+                let s = b_sid[j]
+                order[offsets[s]] = j
+                offsets[s] = offsets[s] + 1u64
+            }
+            let cur: u64 = 0u64
+            for sid in 0..64u64 {
+                let cnt = counts[sid]
+                if cnt > 0u64 {
+                    let b_end = cur + cnt
+                    std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                        let p = cur
+                        while p < b_end {
+                            let j = order[p]
+                            fmt_key9(mut kbuf, b_keys[j])
+                            st.exec_fast_get_hoisted(kbuf, b_hash[j], 0u64, false, mut out)
+                            p = p + 1u64
+                        }
+                    }
+                    cur = b_end
+                    hits = hits + cnt
+                }
+            }
+        }
+    }
+    hits
+}
+
+pub fn run_sync_experiment(n_keys: u64, ops_per_client: u64) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let hdr = "=== Track 3 A/B Sync Shootout: 64-Shard Mutexes vs Thread-Per-Core Shared-Nothing (${n_keys} keys) ===\n"
+    let _ = try { std.sys.Stdio.write_out(hdr)?; true } catch { std.sys.IoError { .. } => false }
+
+    // 1. Preload 64-shard mutex store
+    let sh_store = redblood.shard.ShardedStore.new()
+    defer sh_store.release()
+    {
+        let sh_view = sh_store.shards.view_linear()
+        let kbuf = Vec.with_capacity<u8>(16u64)
+        let vbuf = Vec.with_capacity<u8>(24u64)
+        for i in 0..n_keys {
+            fmt_key9(mut kbuf, i)
+            fmt_val16(mut vbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let sid = redblood.shard.shard_for_hash(kh)
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let _ = st.exec_fast_set_quiet_sec(kbuf, kh, vbuf, 0u64, 1u64, false)
+            }
+        }
+    }
+
+    let pipelines = [1u64, 16u64, 64u64, 512u64]
+    let n_clients: u64 = 8u64
+
+    // Benchmark Engine A: 64-Shard Mutexes (8 client threads)
+    for pi in 0..4u64 {
+        let p_depth = pipelines[pi]
+        let batches = ops_per_client / p_depth
+        let t0 = std.sys.Clock.now()
+        let total_hits: u64 = 0u64
+        let m_init_ch = std.sync.Channel.unbounded<redblood.shard.ShardedStore>()
+        for _ in 0..n_clients {
+            match m_init_ch.send(sh_store.share(0u64)) {
+                .Ok(_) => (),
+                .Err(e) => match move e { .Full { item } | .Closed { item } => item.release() },
+            }
+        }
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for cid in 0..n_clients {
+                let t = fork {
+                    let got_s = try { Option.Some(m_init_ch.recv()?) } catch { std.sync.ChannelClosed => Option.None<redblood.shard.ShardedStore> }
+                    match move got_s {
+                        .Some(s_ref) => run_mutex_client(move s_ref, cid, p_depth, batches, n_keys),
+                        .None => 0u64,
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+            Vec.drain_with(move tasks) { move t =>
+                total_hits = total_hits + std.tasks.Task.join_ok(move t)
+            }
+        }
+        std.sync.Channel.close_drain(move m_init_ch) { move s_ref => s_ref.release() }
+        let dt_ns = std.sys.Clock.now() - t0
+        let mops = if dt_ns > 0u64 { (total_hits * 1000u64) / dt_ns } else { 0u64 }
+        let ns_batch = if batches > 0u64 { dt_ns / batches } else { 0u64 }
+        let msg = "  [A] 64-Shard Mutexes   (8 clients, P=${p_depth}) | ${mops}M ops/s | avg_batch=${ns_batch}ns | hits=${total_hits}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // Benchmark Engine B: Shared-Nothing Thread-Per-Core (5 core owners + 5 client routers = 10 cores)
+    let n_owners: u64 = 5u64
+    let n_routers: u64 = 5u64
+    let owner_sinks = Vec.new_linear<std.sync.Sink<ShardBatchReq>>()
+    let init_ch = std.sync.Channel.unbounded<OwnerInit>()
+    defer {
+        for sk in move owner_sinks { std.sync.Sink.release(move sk) }
+        std.sync.Channel.close_drain(move init_ch) { move oi =>
+            let OwnerInit { rx, .. } = move oi
+            std.sync.Channel.close_drain(move rx) { move r =>
+                let ShardBatchReq { reply_sink, .. } = move r
+                std.sync.Sink.release(move reply_sink)
+            }
+        }
+    }
+    for oid in 0..n_owners {
+        let ch = std.sync.Channel.unbounded<ShardBatchReq>()
+        owner_sinks.push_linear(ch.sink())
+        match init_ch.send(OwnerInit { owner_id: oid, num_owners: n_owners, n_keys, rx: move ch }) {
+            .Ok(_) => (),
+            .Err(e) => match move e {
+                .Full { item } | .Closed { item } => {
+                    let OwnerInit { rx, .. } = move item
+                    std.sync.Channel.close_drain(move rx) { move r =>
+                        let ShardBatchReq { reply_sink, .. } = move r
+                        std.sync.Sink.release(move reply_sink)
+                    }
+                },
+            },
+        }
+    }
+
+    scope {
+        let owner_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..n_owners {
+            let t = fork {
+                let got = try { Option.Some(init_ch.recv()?) } catch { std.sync.ChannelClosed => Option.None<OwnerInit> }
+                if move got is .Some(oi) { run_owner_loop(move oi) }
+            }
+            owner_tasks.push_linear(move t)
+        }
+
+        let sink_view = owner_sinks.view_linear()
+        for pi in 0..4u64 {
+            let p_depth = pipelines[pi]
+            let batches = (ops_per_client / 2u64) / p_depth
+            let r_init_ch = std.sync.Channel.unbounded<RouterInit>()
+            for cid in 0..n_routers {
+                let my_sinks = Vec.new_linear<std.sync.Sink<ShardBatchReq>>()
+                for oid in 0..n_owners { my_sinks.push_linear(sink_view[oid].share()) }
+                match r_init_ch.send(RouterInit { cid, sinks: move my_sinks }) {
+                    .Ok(_) => (),
+                    .Err(e) => match move e {
+                        .Full { item } | .Closed { item } => {
+                            let RouterInit { sinks, .. } = move item
+                            for sk in move sinks { std.sync.Sink.release(move sk) }
+                        },
+                    },
+                }
+            }
+            let t0 = std.sys.Clock.now()
+            let total_hits: u64 = 0u64
+            scope {
+                let ctasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+                for _ in 0..n_routers {
+                    let t = fork {
+                        let got_r = try { Option.Some(r_init_ch.recv()?) } catch { std.sync.ChannelClosed => Option.None<RouterInit> }
+                        let hits: u64 = 0u64
+                        if move got_r is .Some(ri) {
+                            let RouterInit { cid, sinks: lsinks } = move ri
+                            defer { for sk in move lsinks { std.sync.Sink.release(move sk) } }
+                            let sv = lsinks.view_linear()
+                            let rng = 0x123456789abcdef1u64 ^ ((cid + 1u64).wrapping_mul(0x94d049bb133111ebu64))
+                            let kbuf = Vec.with_capacity<u8>(16u64)
+                            for _ in 0..batches {
+                                let rep_ch = std.sync.Channel.unbounded<u64>()
+                                let sent_owners: u64 = 0u64
+                                if p_depth == 1u64 {
+                                    let idx = rng_next(mut rng) % n_keys
+                                    fmt_key9(mut kbuf, idx)
+                                    let kh = redblood.compact.hash_key_bytes(kbuf)
+                                    let oid = std.hash.mix64(kh) % n_owners
+                                    let ks = Vec.with_capacity<u64>(1u64); ks.push(idx)
+                                    let hs = Vec.with_capacity<u64>(1u64); hs.push(kh)
+                                    match sv[oid].send(ShardBatchReq { keys: move ks, hashes: move hs, reply_sink: rep_ch.sink() }) {
+                                        .Ok(_) => { sent_owners = 1u64 },
+                                        .Err(e) => match move e {
+                                            .Full { item } | .Closed { item } => {
+                                                let ShardBatchReq { reply_sink, .. } = move item
+                                                std.sync.Sink.release(move reply_sink)
+                                            },
+                                        },
+                                    }
+                                } else {
+                                    let pk = Vec.with_capacity<Vec<u64>>(n_owners)
+                                    let ph = Vec.with_capacity<Vec<u64>>(n_owners)
+                                    for _ in 0..n_owners {
+                                        pk.push(Vec.with_capacity<u64>(p_depth / n_owners + 4u64))
+                                        ph.push(Vec.with_capacity<u64>(p_depth / n_owners + 4u64))
+                                    }
+                                    for _ in 0..p_depth {
+                                        let idx = rng_next(mut rng) % n_keys
+                                        fmt_key9(mut kbuf, idx)
+                                        let kh = redblood.compact.hash_key_bytes(kbuf)
+                                        let oid = std.hash.mix64(kh) % n_owners
+                                        pk[oid].push(idx)
+                                        ph[oid].push(kh)
+                                    }
+                                    for oid in 0..n_owners {
+                                        if !pk[oid].is_empty() {
+                                            let ks = std.mem.take(mut pk[oid])
+                                            let hs = std.mem.take(mut ph[oid])
+                                            match sv[oid].send(ShardBatchReq { keys: move ks, hashes: move hs, reply_sink: rep_ch.sink() }) {
+                                                .Ok(_) => { sent_owners = sent_owners + 1u64 },
+                                                .Err(e) => match move e {
+                                                    .Full { item } | .Closed { item } => {
+                                                        let ShardBatchReq { reply_sink, .. } = move item
+                                                        std.sync.Sink.release(move reply_sink)
+                                                    },
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                                for _ in 0..sent_owners {
+                                    let got_h = try { rep_ch.recv()? } catch { std.sync.ChannelClosed => 0u64 }
+                                    hits = hits + got_h
+                                }
+                                std.sync.Channel.release(move rep_ch)
+                            }
+                        }
+                        hits
+                    }
+                    ctasks.push_linear(move t)
+                }
+                Vec.drain_with(move ctasks) { move t =>
+                    total_hits = total_hits + std.tasks.Task.join_ok(move t)
+                }
+            }
+            std.sync.Channel.close_drain(move r_init_ch) { move ri =>
+                let RouterInit { sinks, .. } = move ri
+                for sk in move sinks { std.sync.Sink.release(move sk) }
+            }
+            let dt_ns = std.sys.Clock.now() - t0
+            let mops = if dt_ns > 0u64 { (total_hits * 1000u64) / dt_ns } else { 0u64 }
+            let ns_batch = if batches > 0u64 { dt_ns / batches } else { 0u64 }
+            let msg = "  [B] Shared-Nothing IPC (5o+5c, P=${p_depth})   | ${mops}M ops/s | avg_batch=${ns_batch}ns | hits=${total_hits}\n"
+            let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Close all owner sinks so owner threads exit cleanly
+        for i in 0..sink_view.len() {
+            std.sync.Sink.close(sink_view[i])
+        }
+        Vec.drain_with(move owner_tasks) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}

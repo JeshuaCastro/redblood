@@ -1,0 +1,217 @@
+namespace redblood.aof
+
+@derive(std.Eq, Copy)
+pub enum FsyncPolicy {
+    Always,
+    EverySec,
+    No,
+}
+
+@derive(Copy)
+pub struct ReplayStats {
+    pub commands: u64,
+    /// Length of the prefix that parsed cleanly.
+    pub valid_bytes: u64,
+    /// Bytes after `valid_bytes`: a record cut short by a crash, or everything after `corrupt`.
+    pub truncated_tail_bytes: u64,
+    /// The bytes after `valid_bytes` are not RESP at all, so this is damage and not a torn write.
+    pub corrupt: bool,
+}
+
+pub fn ReplayStats.empty() -> ReplayStats {
+    ReplayStats { commands: 0u64, valid_bytes: 0u64, truncated_tail_bytes: 0u64, corrupt: false }
+}
+
+@derive(Copy)
+pub enum Record {
+    Timestamp { consumed: u64, ms: u64 },
+    Command { consumed: u64 },
+    Torn,
+    Corrupt,
+}
+
+/// `#TS:<unix ms>`: the clock the following commands ran under. Redis 7 uses the same line in seconds.
+pub fn write_timestamp(ms: u64, mut out: std.bytes.Bytes) {
+    out.push_str("#TS:")
+    out.push_u64(ms)
+    out.push_str("\r\n")
+}
+
+/// Reads one record from the start of `slice`. For `.Command`, `spans` holds its arguments.
+pub fn next_record(slice: [u8], mut spans: Vec<redblood.resp.Span>) -> Record {
+    if slice[0] == 35u8 {
+        let ms: u64 = 0u64
+        let at: u64 = 4u64
+        while at < slice.len() && at < 24u64 && slice[at] >= 48u8 && slice[at] <= 57u8 {
+            ms = ms.wrapping_mul(10u64).wrapping_add((slice[at] - 48u8).to_u64())
+            at = at + 1u64
+        }
+        if at + 2u64 > slice.len() { return .Torn }
+        if slice[1] != 84u8 || slice[2] != 83u8 || slice[3] != 58u8 || slice[at] != 13u8 || slice[at + 1u64] != 10u8 {
+            return .Corrupt
+        }
+        return .Timestamp { consumed: at + 2u64, ms }
+    }
+    match redblood.resp.parse_cmd_spans(slice, mut spans) {
+        .CompleteResp { consumed } | .CompleteInline { consumed } => .Command { consumed },
+        .Incomplete => .Torn,
+        .Invalid { .. } => .Corrupt,
+    }
+}
+
+/// Cuts a torn tail off the log so new records don't land behind it. The cut bytes are kept in
+/// `<path>.torn`.
+pub fn drop_torn_tail(path: str, stats: ReplayStats) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if stats.truncated_tail_bytes == 0u64 { return }
+    let data = std.sys.Fs.read(path)?
+    std.sys.Fs.write_atomic("${path}.torn", data.view_of()[stats.valid_bytes..data.len()])?
+    std.sys.Fs.write_atomic(path, data.view_of()[0u64..stats.valid_bytes])?
+}
+
+/// Whether `path` holds a log to restart from.
+pub fn has_log(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.len > 0u64
+}
+
+pub linear struct AofWriter {
+    pub path: str,
+    pub fd: std.os.Fd,
+    pub policy: FsyncPolicy,
+    pub last_sync_ms: u64,
+    pub pending_sync: bool,
+    /// Clock of the last `#TS:` line in this file, 0 before the first.
+    pub last_ts: u64,
+    pub buf: std.bytes.Bytes,
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    redblood.store.now_ms()
+}
+
+pub fn AofWriter.open(path: str, policy: FsyncPolicy) -> AofWriter needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    AofWriter {
+        path: path.clone(),
+        fd: move fd,
+        policy,
+        last_sync_ms: now_ms(),
+        pending_sync: false,
+        last_ts: 0u64,
+        buf: std.bytes.Bytes.with_capacity(256u64),
+    }
+}
+
+fn AofWriter.finish_write(mut w: AofWriter, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match w.policy {
+        .Always => {
+            std.sys.Fs.sync(w.fd, std.os.SyncMode.Ordered)?
+            w.last_sync_ms = now
+            w.pending_sync = false
+        },
+        .EverySec => {
+            w.pending_sync = true
+            if now >= w.last_sync_ms + 1000u64 {
+                std.sys.Fs.sync(w.fd, std.os.SyncMode.Ordered)?
+                w.last_sync_ms = now
+                w.pending_sync = false
+            }
+        },
+        .No => (),
+    }
+}
+
+/// Appends records that all ran at clock `now`, already encoded as RESP.
+pub fn AofWriter.append_raw(mut w: AofWriter, raw_resp: [u8], now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.buf.clear()
+    if now != w.last_ts { write_timestamp(now, mut w.buf) }
+    w.buf.push_bytes(raw_resp)
+    std.sys.Fs.write_all(w.fd, w.buf.view_of())?
+    w.last_ts = now
+    w.finish_write(now)?
+}
+
+/// Encodes a span-sliced inline command to RESP and appends it.
+pub fn AofWriter.append_spans(mut w: AofWriter, buf: [u8], spans: [redblood.resp.Span], now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let enc = std.bytes.Bytes.with_capacity(buf.len() + 64u64)
+    redblood.resp.encode_spans_command(buf, spans, mut enc)
+    w.append_raw(enc.view_of(), now)?
+}
+
+pub fn AofWriter.append(mut w: AofWriter, argv: [Vec<u8>]) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    w.append_at(argv, now_ms())?
+}
+
+pub fn AofWriter.append_at(mut w: AofWriter, argv: [Vec<u8>], now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let enc = std.bytes.Bytes.with_capacity(256u64)
+    redblood.resp.encode_command(argv, mut enc)
+    w.append_raw(enc.view_of(), now)?
+}
+
+pub fn AofWriter.maybe_sync_at(mut w: AofWriter, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.policy is .EverySec && w.pending_sync {
+        if now >= w.last_sync_ms + 1000u64 {
+            std.sys.Fs.sync(w.fd, std.os.SyncMode.Ordered)?
+            w.last_sync_ms = now
+            w.pending_sync = false
+        }
+    }
+}
+
+pub fn AofWriter.maybe_sync(mut w: AofWriter) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    w.maybe_sync_at(now_ms())?
+}
+
+pub fn AofWriter.close(move w: AofWriter) needs { std.sys.Fs } {
+    let AofWriter { fd, pending_sync, .. } = move w
+    if pending_sync {
+        let _ = try { std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Replays the log into a single `Store`; see `ShardedStore.replay_aof`.
+pub fn replay(path: str, mut store: redblood.store.Store) -> ReplayStats needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return ReplayStats.empty()
+    }
+    let data = std.sys.Fs.read(path)?
+    let bytes = data.view_of()
+    let now = now_ms()
+    let spans = Vec.with_capacity<redblood.resp.Span>(16u64)
+    let sink = std.bytes.Bytes.with_capacity(256u64)
+    let stats = ReplayStats.empty()
+
+    while stats.valid_bytes < bytes.len() {
+        let slice = bytes[stats.valid_bytes..bytes.len()]
+        match next_record(slice, mut spans) {
+            .Timestamp { consumed, ms } => {
+                now = ms
+                stats.valid_bytes = stats.valid_bytes + consumed
+            },
+            .Command { consumed } => {
+                if spans.len() > 0u64 {
+                    sink.clear()
+                    let _ = store.execute_spans(slice, spans, now, mut sink)
+                    stats.commands = stats.commands + 1u64
+                }
+                stats.valid_bytes = stats.valid_bytes + consumed
+            },
+            .Torn => break,
+            .Corrupt => {
+                stats.corrupt = true
+                break
+            },
+        }
+    }
+    stats.truncated_tail_bytes = bytes.len() - stats.valid_bytes
+    stats
+}
+
+/// Atomically compact the live dataset in `store` into `path`.
+pub fn rewrite(path: str, store: redblood.store.Store) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    store.dump_aof(mut buf)
+    let written = buf.len()
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+    written
+}

@@ -1,0 +1,323 @@
+namespace redblood.compact
+
+/// Inline capacity (bytes) for both `CompactKey` and `InlineStr`.
+/// 16 bytes + 1 byte len + 1 byte enum tag = 24 bytes total (0 heap mallocs!).
+pub const INLINE_CAP: u64 = 16u64
+
+@inline
+@overflow(wrap)
+fn load_tail_u64_le(s: [u8], off: u64, end: u64) -> u64 {
+    let rem = end - off
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rem {
+        w = w | (s[off + i].to_u64() << (i * 8u64))
+        i = i + 1u64
+    }
+    w
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn pack_u64_pair(s: [u8]) -> (u64, u64) {
+    let n = s.len()
+    if n == 16u64 {
+        (std.bytes.load_u64_le(s, 0u64), std.bytes.load_u64_le(s, 8u64))
+    } else if n > 8u64 {
+        (std.bytes.load_u64_le(s, 0u64), std.bytes.load_u64_le(s, n - 8u64) >> ((16u64 - n) * 8u64))
+    } else if n == 8u64 {
+        (std.bytes.load_u64_le(s, 0u64), 0u64)
+    } else if n >= 4u64 {
+        let lo = std.bytes.load_u32_le(s, 0u64).to_u64()
+        let hi = std.bytes.load_u32_le(s, n - 4u64).to_u64() >> ((8u64 - n) * 8u64)
+        (lo | (hi << 32u64), 0u64)
+    } else {
+        (load_tail_u64_le(s, 0u64, n), 0u64)
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn push_u64_pair(w0: u64, w1: u64, len: u8, mut out: std.bytes.Bytes) {
+    let n = len.to_u64()
+    if n == 16u64 {
+        out.push_u64_le(w0)
+        out.push_u64_le(w1)
+        return
+    }
+    if n >= 8u64 {
+        out.push_u64_le(w0)
+        let rem = n - 8u64
+        let v = w1
+        let i: u64 = 0u64
+        while i < rem {
+            out.push_byte((v & 255u64).to_u8())
+            v = v >> 8u64
+            i = i + 1u64
+        }
+        return
+    }
+    let v = w0
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte((v & 255u64).to_u8())
+        v = v >> 8u64
+        i = i + 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn push_u64_pair_vec(w0: u64, w1: u64, len: u8, mut out: Vec<u8>) {
+    let n = len.to_u64()
+    let i: u64 = 0u64
+    let v0 = w0
+    let first = if n < 8u64 { n } else { 8u64 }
+    while i < first {
+        out.push((v0 & 255u64).to_u8())
+        v0 = v0 >> 8u64
+        i = i + 1u64
+    }
+    if n > 8u64 {
+        let v1 = w1
+        let rem = n - 8u64
+        let j: u64 = 0u64
+        while j < rem {
+            out.push((v1 & 255u64).to_u8())
+            v1 = v1 >> 8u64
+            j = j + 1u64
+        }
+    }
+}
+
+/// Two secret words that key the string-table hash. The server draws them from the OS at startup, so
+/// a client cannot precompute keys that land in one segment (hash flooding). `HashSeed.fixed()` is
+/// for tests, benchmarks and the side maps, where every run must hash alike.
+@derive(Copy)
+pub struct HashSeed {
+    pub s0: u64,
+    pub s1: u64,
+}
+
+const FIXED_S0: u64 = 0x9e3779b97f4a7c15u64
+const FIXED_S1: u64 = 0xe7037ed1a0b428dbu64
+const HASH_K: u64 = 0x8ebc6af09c88c6e3u64
+
+@inline(always)
+pub fn HashSeed.fixed() -> HashSeed {
+    HashSeed { s0: FIXED_S0, s1: FIXED_S1 }
+}
+
+pub fn HashSeed.random() -> HashSeed needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(16u64)?
+    HashSeed { s0: std.bytes.load_u64_le(b, 0u64), s1: std.bytes.load_u64_le(b, 8u64) }
+}
+
+/// Folds the full 128-bit product. Both factors are masked with a secret word before the first
+/// fold: `std.hash.wyhash` masks its input words with public constants, so a word equal to the
+/// constant zeroes its state for every seed and any two prefixes before it collide.
+@inline(always)
+@overflow(wrap)
+fn fold_mul(a: u64, b: u64) -> u64 {
+    (a * b) ^ std.u64.mul_hi(a, b)
+}
+
+/// Hash of a key already packed in `(w0, w1)`; equals `hash_key_seeded` of the same bytes.
+@inline(always)
+@overflow(wrap)
+pub fn hash_words_seeded(w0: u64, w1: u64, len: u64, acc: u64, s0: u64) -> u64 {
+    let a = w0 ^ s0
+    let b = w1 ^ acc
+    fold_mul((a * b) ^ s0 ^ len, std.u64.mul_hi(a, b) ^ HASH_K)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn hash_key_seeded(s: [u8], seed: HashSeed) -> u64 {
+    let n = s.len()
+    if n <= INLINE_CAP {
+        let (w0, w1) = pack_u64_pair(s)
+        return hash_words_seeded(w0, w1, n, seed.s1, seed.s0)
+    }
+    hash_long_seeded(s, seed)
+}
+
+@inline(never)
+@overflow(wrap)
+fn hash_long_seeded(s: [u8], seed: HashSeed) -> u64 {
+    let n = s.len()
+    let acc = seed.s1
+    let at: u64 = 0u64
+    while at + 16u64 < n {
+        acc = fold_mul(std.bytes.load_u64_le(s, at) ^ seed.s0, std.bytes.load_u64_le(s, at + 8u64) ^ acc)
+        at = at + 16u64
+    }
+    hash_words_seeded(std.bytes.load_u64_le(s, n - 16u64), std.bytes.load_u64_le(s, n - 8u64), n, acc, seed.s0)
+}
+
+@inline(always)
+pub fn hash_inline_words(w0: u64, w1: u64, len: u8) -> u64 {
+    hash_words_seeded(w0, w1, len.to_u64(), FIXED_S1, FIXED_S0)
+}
+
+/// `hash_key_seeded` under the fixed seed. Matches `std.Hash for CompactKey`.
+@inline(always)
+pub fn hash_key_bytes(s: [u8]) -> u64 {
+    hash_key_seeded(s, HashSeed.fixed())
+}
+
+/// 24-byte compact key: keys <= 16 bytes live 100% inline (0 heap mallocs!).
+/// Longer keys live in a `Box<Vec<u8>>` (8-byte pointer so enum stays 24 bytes!).
+@derive(std.Eq)
+pub enum CompactKey {
+    Inline { w0: u64, w1: u64, len: u8 },
+    Heap(Box<Vec<u8>>),
+}
+
+impl std.Hash for CompactKey {
+    fn hash(k: CompactKey) -> u64 {
+        match k {
+            .Inline { w0, w1, len } => hash_inline_words(w0, w1, len),
+            .Heap(bv) => hash_key_bytes(bv.view().view_of()),
+        }
+    }
+}
+
+@inline
+pub fn CompactKey.from_slice(s: [u8]) -> CompactKey {
+    let n = s.len()
+    if n <= INLINE_CAP {
+        let (w0, w1) = pack_u64_pair(s)
+        CompactKey.Inline { w0, w1, len: n.to_u8() }
+    } else {
+        CompactKey.Heap(Box.new(s.to_vec()))
+    }
+}
+
+@inline
+pub fn CompactKey.from_vec(move v: Vec<u8>) -> CompactKey {
+    let n = v.len()
+    if n <= INLINE_CAP {
+        let (w0, w1) = pack_u64_pair(v.view_of())
+        CompactKey.Inline { w0, w1, len: n.to_u8() }
+    } else {
+        CompactKey.Heap(Box.new(move v))
+    }
+}
+
+@inline
+pub fn CompactKey.len(k: CompactKey) -> u64 {
+    match k {
+        .Inline { len, .. } => len.to_u64(),
+        .Heap(bv) => bv.view().len(),
+    }
+}
+
+/// Zero-allocation equality check against an arbitrary `[u8]` slice (3 register ops for inline keys!).
+@inline
+pub fn CompactKey.eq_slice(k: CompactKey, s: [u8]) -> bool {
+    match k {
+        .Inline { w0, w1, len } => {
+            if s.len() != len.to_u64() {
+                return false
+            }
+            let (sw0, sw1) = pack_u64_pair(s)
+            w0 == sw0 && w1 == sw1
+        },
+        .Heap(bv) => bv.view().view_of().eq(s),
+    }
+}
+
+pub fn CompactKey.to_vec(k: CompactKey) -> Vec<u8> {
+    match k {
+        .Inline { w0, w1, len } => {
+            let v = Vec.with_capacity<u8>(len.to_u64())
+            push_u64_pair_vec(w0, w1, len, mut v)
+            v
+        },
+        .Heap(bv) => bv.view().to_owned(),
+    }
+}
+
+@inline
+pub fn CompactKey.write_bulk(k: CompactKey, mut out: std.bytes.Bytes) {
+    match k {
+        .Inline { w0, w1, len } => write_inline_bulk(w0, w1, len, mut out),
+        .Heap(bv) => redblood.resp.write_bulk(bv.view().view_of(), mut out),
+    }
+}
+
+/// Zero-allocation RESP2 bulk-string encoder directly from inline registers `(w0, w1, len)`!
+@inline
+@overflow(wrap)
+pub fn write_inline_bulk(w0: u64, w1: u64, len: u8, mut out: std.bytes.Bytes) {
+    let n = len.to_u64()
+    out.reserve(n + 8u64)
+    out.push_byte(36u8) // '$'
+    if n < 10u64 {
+        out.push_byte((48u64 + n).to_u8())
+    } else {
+        out.push_byte(49u8) // '1'
+        out.push_byte((38u64 + n).to_u8()) // '0' + (n - 10)
+    }
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    push_u64_pair(w0, w1, len, mut out)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+}
+
+// ============================================================================
+// 8-BYTE PACKED ENTRY METADATA (`has_expiry: 1b | last_access_sec: 31b | approx_bytes: 32b`)
+// Shrinks `Entry` metadata from 32 bytes -> 8 bytes!
+// ============================================================================
+
+const EXPIRY_BIT: u64 = 9223372036854775808u64 // 1 << 63
+const MASK_31: u64 = 2147483647u64            // (1 << 31) - 1
+const MASK_32: u64 = 4294967295u64            // (1 << 32) - 1
+
+@inline
+@overflow(wrap)
+pub fn pack_meta(has_expiry: bool, now_ms: u64, approx_bytes: u64) -> u64 {
+    let exp_b = if has_expiry { EXPIRY_BIT } else { 0u64 }
+    let lru_ms = now_ms & MASK_31
+    let ab = if approx_bytes > MASK_32 { MASK_32 } else { approx_bytes }
+    exp_b | (lru_ms << 32u64) | ab
+}
+
+@inline
+pub fn meta_has_expiry(meta: u64) -> bool {
+    (meta & EXPIRY_BIT) != 0u64
+}
+
+@inline
+pub fn meta_set_expiry(meta: u64, has_expiry: bool) -> u64 {
+    if has_expiry { meta | EXPIRY_BIT } else { meta & (EXPIRY_BIT ^ 18446744073709551615u64) }
+}
+
+@inline
+@overflow(wrap)
+pub fn meta_lru_idle_ms(meta: u64, now_ms: u64) -> u64 {
+    let now_31 = now_ms & MASK_31
+    let ts_31 = (meta >> 32u64) & MASK_31
+    (now_31.wrapping_sub(ts_31)) & MASK_31
+}
+
+@inline
+@overflow(wrap)
+pub fn meta_with_lru(meta: u64, now_ms: u64) -> u64 {
+    let lru_ms = now_ms & MASK_31
+    let keep = meta & (EXPIRY_BIT | MASK_32)
+    keep | (lru_ms << 32u64)
+}
+
+@inline
+pub fn meta_approx_bytes(meta: u64) -> u64 {
+    meta & MASK_32
+}
+
+@inline
+pub fn meta_with_bytes(meta: u64, approx_bytes: u64) -> u64 {
+    let ab = if approx_bytes > MASK_32 { MASK_32 } else { approx_bytes }
+    (meta & (MASK_32 ^ 18446744073709551615u64)) | ab
+}

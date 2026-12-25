@@ -1,0 +1,71 @@
+namespace redblood.commands
+
+/// What `MULTI` needs to know about a command before it can be queued.
+@derive(std.Eq, Copy)
+pub enum Check {
+    Ok,
+    Unknown,
+    WrongArity,
+    /// Handled by the connection rather than the store, so it can't run inside `EXEC`.
+    NotInMulti,
+}
+
+/// Every command the server answers, with its arity counted as Redis does: the name is included, and
+/// a negative number means "at least". 0 means the name is unknown.
+fn arity(name: str) -> i64 {
+    match name {
+        "GET" | "STRLEN" | "INCR" | "DECR" | "GETDEL" | "TTL" | "PTTL" | "PERSIST" | "TYPE" => 2i64,
+        "GETSET" | "SETNX" | "APPEND" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" => 3i64,
+        "SETEX" | "PSETEX" | "GETRANGE" => 4i64,
+        "SET" => -3i64,
+        "DEL" | "UNLINK" | "EXISTS" | "MGET" => -2i64,
+        "MSET" => -3i64,
+        "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => -3i64,
+        "RENAME" | "RENAMENX" => 3i64,
+        "KEYS" => 2i64,
+        "SCAN" => -2i64,
+        "DBSIZE" | "TIME" => 1i64,
+        "FLUSHDB" | "FLUSHALL" | "PING" | "INFO" | "COMMAND" => -1i64,
+        "ECHO" => 2i64,
+        "CONFIG" | "MEMORY" => -2i64,
+        "LPUSH" | "RPUSH" => -3i64,
+        "LPOP" | "RPOP" => -2i64,
+        "LLEN" => 2i64,
+        "LINDEX" => 3i64,
+        "LRANGE" | "LSET" | "LTRIM" => 4i64,
+        "HSET" | "HMSET" => -4i64,
+        "HSETNX" | "HINCRBY" => 4i64,
+        "HGET" | "HEXISTS" => 3i64,
+        "HMGET" | "HDEL" => -3i64,
+        "HGETALL" | "HKEYS" | "HVALS" | "HLEN" => 2i64,
+        "SADD" | "SREM" => -3i64,
+        "SISMEMBER" => 3i64,
+        "SMEMBERS" | "SCARD" => 2i64,
+        "SUNION" | "SINTER" | "SDIFF" => -2i64,
+        "ZADD" => -4i64,
+        "ZREM" => -3i64,
+        "ZCARD" => 2i64,
+        "ZSCORE" | "ZRANK" | "ZREVRANK" => 3i64,
+        "ZCOUNT" | "ZINCRBY" => 4i64,
+        "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" => -4i64,
+        _ => 0i64,
+    }
+}
+
+fn is_connection_level(name: str) -> bool {
+    match name {
+        "SUBSCRIBE" | "UNSUBSCRIBE" | "PUBLISH" | "PUBSUB" | "CLIENT" | "HELLO" | "AUTH" | "SAVE" | "BGREWRITEAOF" | "SHUTDOWN" => true,
+        _ => false,
+    }
+}
+
+pub fn check(argv: [Vec<u8>]) -> Check {
+    if argv.is_empty() || argv[0].len() > 32u64 { return .Unknown }
+    let name = std.text.upper(std.text.from_utf8_lossy(argv[0]))
+    if is_connection_level(name) { return .NotInMulti }
+    let a = arity(name)
+    if a == 0i64 { return .Unknown }
+    let n = argv.len().to_i64()
+    if (a > 0i64 && n != a) || (a < 0i64 && n < -a) { return .WrongArity }
+    .Ok
+}

@@ -1,0 +1,889 @@
+namespace redblood
+
+fn usage() -> str {
+    "Redblood v0.1.0 (pre-alpha): a Redis-compatible server written in Blood
+
+Usage: redblood [options]
+
+  --host, -H ADDR             IPv4 address to bind (default 127.0.0.1)
+  --port, -p PORT             TCP port (default 6379)
+  --unix PATH                 also listen on a Unix domain socket
+  --workers, -w N|auto        event-loop threads, 1 to 64 (default 1)
+  --aof PATH                  append-only log; replayed at startup
+  --fsync always|everysec|no  when to sync the log (default everysec)
+  --rdb PATH                  snapshot file; loaded only when there is no log
+  --maxmemory SIZE            limit for keys and values, at least 1mb (default none)
+  --maxmemory-policy POLICY   noeviction, allkeys-lru or volatile-lru (default noeviction)
+  --requirepass SECRET        require AUTH
+
+There is no TLS. Run it on trusted networks only.
+"
+}
+
+fn parse_byte_size(s: str) -> Option<u64> {
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0u64 {
+        return Option.None
+    }
+    // Split numeric prefix from optional unit suffix (b, k, kb, m, mb, g, gb)
+    let split: u64 = 0u64
+    while split < bs.len() && bs[split] >= 48u8 && bs[split] <= 57u8 {
+        split = split + 1u64
+    }
+    if split == 0u64 {
+        return Option.None
+    }
+    let base_i = try {
+        std.num.parse_i64_bytes(bs.view_of()[0..split])?
+    } catch {
+        std.Malformed { .. } | std.Overflow => return Option.None
+    }
+    if base_i < 0i64 {
+        return Option.None
+    }
+    let base = base_i.to_u64()
+    let suffix = bs.view_of()[split..bs.len()]
+    let mult: u64 = if suffix.len() == 0u64 || redblood.resp.ascii_upper_eq(suffix, "B") {
+        1u64
+    } else if redblood.resp.ascii_upper_eq(suffix, "K") || redblood.resp.ascii_upper_eq(suffix, "KB") {
+        1024u64
+    } else if redblood.resp.ascii_upper_eq(suffix, "M") || redblood.resp.ascii_upper_eq(suffix, "MB") {
+        1048576u64
+    } else if redblood.resp.ascii_upper_eq(suffix, "G") || redblood.resp.ascii_upper_eq(suffix, "GB") {
+        1073741824u64
+    } else {
+        return Option.None
+    }
+    if mult > 1u64 && base > 18446744073709551615u64 / mult {
+        return Option.None
+    }
+    Option.Some(base * mult)
+}
+
+fn run_core_bench() needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let ncores = std.tasks.Tasks.width()
+    let workers = if ncores == 0u64 { 1u64 } else { ncores }
+    let header = "Redblood in-process core benchmark (${workers} hardware threads, -O3 + LTO):\n"
+    let _ = try { std.sys.Stdio.write_out(header)?; true } catch { std.sys.IoError { .. } => false }
+
+    // 1. Multi-core NEON SIMD PING parser + 64x PONG encoder (full RESP wire-in -> wire-out)
+    let ping_iters: u64 = 25000u64
+    let ping_batch: u64 = 4096u64
+    let t0 = std.sys.Clock.now()
+    scope {
+        let tasks = Vec.new_linear()
+        for _ in 0..workers {
+            let t = fork {
+                let wire = std.bytes.Bytes.with_capacity(ping_batch * 14u64)
+                for _ in 0..ping_batch {
+                    wire.push_str("*1\r\n$4\r\nPING\r\n")
+                }
+                let out = std.bytes.Bytes.with_capacity(ping_batch * 7u64)
+                let raw = wire.view_of()
+                let total: u64 = 0u64
+                for _ in 0..ping_iters {
+                    let n = redblood.resp.count_simd_pings(raw, 0u64)
+                    out.clear()
+                    redblood.server.write_pongs_pub(n, mut out)
+                    total = total + n
+                }
+                total
+            }
+            tasks.push_linear(move t)
+        }
+        let grand: u64 = 0u64
+        Vec.drain_with(move tasks) { move t =>
+            grand = grand + std.tasks.Task.join_ok(move t)
+        }
+        let dt_ns = std.sys.Clock.now() - t0
+        let ops_sec = if dt_ns > 0u64 { (grand * 1000000000u64) / dt_ns } else { 0u64 }
+        let m_ops = ops_sec / 1000000u64
+        let msg = "  NEON SIMD PING+PONG (wire-in -> wire-out): ${ops_sec} ops/sec (${m_ops}M ops/sec, total=${grand})\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // 2. Multi-core parallel Store pre-hashed GET + RESP2 encode
+    let get_iters: u64 = 10000000u64
+    let t1 = std.sys.Clock.now()
+    scope {
+        let tasks = Vec.new_linear()
+        for _ in 0..workers {
+            let t = fork {
+                let s = redblood.store.Store.new()
+                let k = std.bytes.of_str("player:0042")
+                let v = std.bytes.of_str("hello world")
+                let kh = redblood.compact.hash_key_bytes(k)
+                let out = std.bytes.Bytes.with_capacity(65536u64)
+                let _ = s.exec_fast_set(k, kh, v, 0u64, mut out)
+                let acc: u64 = 0u64
+                for i in 0..get_iters {
+                    if (i & 1023u64) == 0u64 { out.clear() }
+                    s.exec_fast_get_hoisted(k, kh, 0u64, false, mut out)
+                    acc = acc + 1u64
+                }
+                acc
+            }
+            tasks.push_linear(move t)
+        }
+        let grand_g: u64 = 0u64
+        Vec.drain_with(move tasks) { move t =>
+            grand_g = grand_g + std.tasks.Task.join_ok(move t)
+        }
+        let dt_ns = std.sys.Clock.now() - t1
+        let ops_sec = if dt_ns > 0u64 { (grand_g * 1000000000u64) / dt_ns } else { 0u64 }
+        let m_ops = ops_sec / 1000000u64
+        let msg = "  In-Process Store GET + RESP2 encode:       ${ops_sec} ops/sec (${m_ops}M ops/sec, total=${grand_g})\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn parse_args(args: [str]) -> Option<redblood.server.Config> needs { std.sys.Stdio, std.tasks.Tasks } {
+    let cfg = redblood.server.Config {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            let _ = try { std.sys.Stdio.write_out(usage())?; true } catch { std.sys.IoError { .. } => false }
+            return Option.None
+        } else if (a == "--host" || a == "-H") && i + 1u64 < args.len() {
+            cfg.host = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if (a == "--port" || a == "-p") && i + 1u64 < args.len() {
+            let parsed = try {
+                Option.Some(std.num.parse_u16(args[i + 1u64])?)
+            } catch {
+                std.Malformed { .. } | std.Overflow => Option.None<u16>
+            }
+            match parsed {
+                .Some(p) => cfg.port = p,
+                .None => {
+                    std.sys.Stdio.eprintln("redblood: invalid --port value")
+                    return Option.None
+                },
+            }
+            i = i + 2u64
+        } else if (a == "--workers" || a == "-w") && i + 1u64 < args.len() {
+            let wval = args[i + 1u64]
+            if wval == "auto" {
+                let w = std.tasks.Tasks.width()
+                cfg.workers = if w == 0u64 { 1u64 } else { w }
+            } else {
+                let parsed = try {
+                    Option.Some(std.num.parse_u64(wval)?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow => Option.None<u64>
+                }
+                match parsed {
+                    .Some(n) if n >= 1u64 && n <= 64u64 => cfg.workers = n,
+                    _ => {
+                        std.sys.Stdio.eprintln("redblood: invalid --workers (use 1..64 or auto)")
+                        return Option.None
+                    },
+                }
+            }
+            i = i + 2u64
+        } else if a == "--aof" && i + 1u64 < args.len() {
+            cfg.aof_path = Option.Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--rdb" && i + 1u64 < args.len() {
+            cfg.rdb_path = Option.Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--fsync" && i + 1u64 < args.len() {
+            let mode = args[i + 1u64]
+            if mode == "always" {
+                cfg.fsync = redblood.aof.FsyncPolicy.Always
+            } else if mode == "everysec" {
+                cfg.fsync = redblood.aof.FsyncPolicy.EverySec
+            } else if mode == "no" {
+                cfg.fsync = redblood.aof.FsyncPolicy.No
+            } else {
+                std.sys.Stdio.eprintln("redblood: invalid --fsync (use always|everysec|no)")
+                return Option.None
+            }
+            i = i + 2u64
+        } else if a == "--maxmemory" && i + 1u64 < args.len() {
+            match parse_byte_size(args[i + 1u64]) {
+                .Some(n) if n == 0u64 || n >= 1048576u64 => cfg.max_memory = n,
+                .Some(_) => {
+                    std.sys.Stdio.eprintln("redblood: --maxmemory must be 0 (no limit) or at least 1mb: the limit is split evenly over 64 shards")
+                    return Option.None
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("redblood: invalid --maxmemory (e.g. 64mb, 1gb, or bytes)")
+                    return Option.None
+                },
+            }
+            i = i + 2u64
+        } else if a == "--maxmemory-policy" && i + 1u64 < args.len() {
+            let pol = args[i + 1u64]
+            if pol == "noeviction" {
+                cfg.eviction_policy = redblood.store.EvictionPolicy.NoEviction
+            } else if pol == "allkeys-lru" {
+                cfg.eviction_policy = redblood.store.EvictionPolicy.AllKeysLru
+            } else if pol == "volatile-lru" {
+                cfg.eviction_policy = redblood.store.EvictionPolicy.VolatileLru
+            } else {
+                std.sys.Stdio.eprintln("redblood: invalid --maxmemory-policy (use noeviction|allkeys-lru|volatile-lru)")
+                return Option.None
+            }
+            i = i + 2u64
+        } else if a == "--unix" && i + 1u64 < args.len() {
+            cfg.unix_path = Option.Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--requirepass" && i + 1u64 < args.len() {
+            cfg.requirepass = Option.Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else {
+            std.sys.Stdio.eprintln("redblood: unknown argument: $a")
+            return Option.None
+        }
+    }
+    Option.Some(move cfg)
+}
+
+@overflow(wrap)
+fn bench_rng(mut s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+fn fmt_k9(mut dst: Vec<u8>, idx: u64) {
+    dst.clear()
+    dst.push(107u8) // 'k'
+    dst.push(58u8)  // ':'
+    let d: u64 = 1000000u64
+    let rem = idx
+    for _ in 0..7u64 {
+        dst.push((48u64 + (rem / d) % 10u64).to_u8())
+        d = d / 10u64
+    }
+}
+
+fn fmt_v16(mut dst: Vec<u8>, idx: u64) {
+    dst.clear()
+    dst.push(118u8) // 'v'
+    dst.push(58u8)  // ':'
+    for _ in 0..7u64 { dst.push(48u8) }
+    let d: u64 = 1000000u64
+    let rem = idx
+    for _ in 0..7u64 {
+        dst.push((48u64 + (rem / d) % 10u64).to_u8())
+        d = d / 10u64
+    }
+}
+
+fn run_tables_bench(n_keys: u64, n_reads: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    let hdr = "=== CompactTable Architecture Shootout (${n_keys} keys, 25B payload, ${n_reads} random GETs) ===\n"
+    let _ = try { std.sys.Stdio.write_out(hdr)?; true } catch { std.sys.IoError { .. } => false }
+
+    let kbuf = Vec.with_capacity<u8>(16u64)
+    let vbuf = Vec.with_capacity<u8>(32u64)
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+
+    // 0. Reference Baseline: v2 Store (std.Map<CompactKey, Entry>)
+    {
+        let st = redblood.store.Store.new()
+        let t0 = std.sys.Clock.now()
+        for i in 0..n_keys {
+            fmt_k9(mut kbuf, i)
+            fmt_v16(mut vbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let _ = st.exec_fast_set_quiet(kbuf, kh, vbuf, 0u64, false)
+        }
+        let load_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        let rng: u64 = 0x123456789abcdef1u64
+        let t1 = std.sys.Clock.now()
+        let hits: u64 = 0u64
+        for r in 0..n_reads {
+            if (r & 1023u64) == 0u64 { out.clear() }
+            let idx = bench_rng(mut rng) % n_keys
+            fmt_k9(mut kbuf, idx)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            st.exec_fast_get_hoisted(kbuf, kh, 0u64, false, mut out)
+            hits = hits + 1u64
+        }
+        let dt_ns = std.sys.Clock.now() - t1
+        let ns_op = if n_reads > 0u64 { dt_ns / n_reads } else { 0u64 }
+        let mops = if dt_ns > 0u64 { (n_reads * 1000u64) / dt_ns } else { 0u64 }
+        let est_bpk = (st.entries.capacity() * 68u64) / n_keys
+        let msg = "  [0] v2 std.Map<CompactKey,Entry> | load=${load_ms}ms | randGET=${ns_op}ns/op (${mops}M/s, 1-core) | est_table=~${est_bpk}B/key | hits=${hits}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // 1. PackedArenaSwiss (v4: fused inline decode + word-eq + memcpy overwrite + 4-way pipelined GET!)
+    {
+        let tbl = redblood.compact_table.PackedArenaSwiss.new()
+        let t0 = std.sys.Clock.now()
+        for i in 0..n_keys {
+            fmt_k9(mut kbuf, i)
+            fmt_v16(mut vbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let _ = tbl.set_str_accounting(kbuf, kh, vbuf, false, 1u64)
+        }
+        let load_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        let st_load = tbl.stats()
+        let bpk = st_load.approx_total_bytes / n_keys
+        let ovh = if bpk > 25u64 { bpk - 25u64 } else { 0u64 }
+
+        // Scalar random GET
+        let rng: u64 = 0x123456789abcdef1u64
+        let t1 = std.sys.Clock.now()
+        let hits: u64 = 0u64
+        for r in 0..n_reads {
+            if (r & 1023u64) == 0u64 { out.clear() }
+            let idx = bench_rng(mut rng) % n_keys
+            fmt_k9(mut kbuf, idx)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            if tbl.get_write_resp(kbuf, kh, mut out) { hits = hits + 1u64 }
+        }
+        let dt_ns = std.sys.Clock.now() - t1
+        let ns_op = if n_reads > 0u64 { dt_ns / n_reads } else { 0u64 }
+        let mops = if dt_ns > 0u64 { (n_reads * 1000u64) / dt_ns } else { 0u64 }
+
+        // 4-way software-pipelined random GET
+        let k0 = Vec.with_capacity<u8>(16u64)
+        let k1 = Vec.with_capacity<u8>(16u64)
+        let k2 = Vec.with_capacity<u8>(16u64)
+        let k3 = Vec.with_capacity<u8>(16u64)
+        rng = 0x123456789abcdef1u64
+        let t1p = std.sys.Clock.now()
+        let hits_p: u64 = 0u64
+        let r_p: u64 = 0u64
+        while r_p + 4u64 <= n_reads {
+            if (r_p & 1023u64) == 0u64 { out.clear() }
+            fmt_k9(mut k0, bench_rng(mut rng) % n_keys)
+            fmt_k9(mut k1, bench_rng(mut rng) % n_keys)
+            fmt_k9(mut k2, bench_rng(mut rng) % n_keys)
+            fmt_k9(mut k3, bench_rng(mut rng) % n_keys)
+            let h0 = redblood.compact.hash_key_bytes(k0)
+            let h1 = redblood.compact.hash_key_bytes(k1)
+            let h2 = redblood.compact.hash_key_bytes(k2)
+            let h3 = redblood.compact.hash_key_bytes(k3)
+            let (h4, _, _, _, _, _, _, _, _) = tbl.get4_pipelined_resp(k0, h0, k1, h1, k2, h2, k3, h3, mut out)
+            hits_p = hits_p + h4
+            r_p = r_p + 4u64
+        }
+        let dt_p = std.sys.Clock.now() - t1p
+        let ns_p = if r_p > 0u64 { dt_p / r_p } else { 0u64 }
+        let mops_p = if dt_p > 0u64 { (r_p * 1000u64) / dt_p } else { 0u64 }
+
+        // Random in-place SET overwrite + churn validation
+        rng = 0x123456789abcdef1u64
+        let t_set = std.sys.Clock.now()
+        for _ in 0..n_reads {
+            let idx = bench_rng(mut rng) % n_keys
+            fmt_k9(mut kbuf, idx)
+            fmt_v16(mut vbuf, idx ^ 85u64)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            tbl.set(kbuf, kh, vbuf, 1u64)
+        }
+        let dt_s = std.sys.Clock.now() - t_set
+        let ns_s = if n_reads > 0u64 { dt_s / n_reads } else { 0u64 }
+        let mops_s = if dt_s > 0u64 { (n_reads * 1000u64) / dt_s } else { 0u64 }
+
+        let churn_n = n_keys / 10u64
+        for i in 0..churn_n {
+            fmt_k9(mut kbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let _ = tbl.del(kbuf, kh)
+        }
+
+        let msg = "  [1] PackedArenaSwiss v4          | load=${load_ms}ms | GET=${ns_op}ns (${mops}M/s) | pipe4GET=${ns_p}ns (${mops_p}M/s) | randSET=${ns_s}ns (${mops_s}M/s) | total=${bpk}B/k (ovh=${ovh}B/k) | hits=${hits}/${hits_p}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // 2. Bucket14Table (Exact 128B single Apple Silicon cache line: 16B ctrl + 14*8B slots!)
+    {
+        let tbl = redblood.compact_table.Bucket14Table.new()
+        let t0 = std.sys.Clock.now()
+        for i in 0..n_keys {
+            fmt_k9(mut kbuf, i)
+            fmt_v16(mut vbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            tbl.set(kbuf, kh, vbuf, 1u64)
+        }
+        let load_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        let st_load = tbl.stats()
+        let bpk = st_load.approx_total_bytes / n_keys
+        let ovh = if bpk > 25u64 { bpk - 25u64 } else { 0u64 }
+
+        let rng: u64 = 0x123456789abcdef1u64
+        let t1 = std.sys.Clock.now()
+        let hits: u64 = 0u64
+        for r in 0..n_reads {
+            if (r & 1023u64) == 0u64 { out.clear() }
+            let idx = bench_rng(mut rng) % n_keys
+            fmt_k9(mut kbuf, idx)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            if tbl.get_write_resp(kbuf, kh, mut out) { hits = hits + 1u64 }
+        }
+        let dt_ns = std.sys.Clock.now() - t1
+        let ns_op = if n_reads > 0u64 { dt_ns / n_reads } else { 0u64 }
+        let mops = if dt_ns > 0u64 { (n_reads * 1000u64) / dt_ns } else { 0u64 }
+
+        // 4-way software-pipelined random GET on Bucket14
+        let k0 = Vec.with_capacity<u8>(16u64)
+        let k1 = Vec.with_capacity<u8>(16u64)
+        let k2 = Vec.with_capacity<u8>(16u64)
+        let k3 = Vec.with_capacity<u8>(16u64)
+        rng = 0x123456789abcdef1u64
+        let t1p = std.sys.Clock.now()
+        let hits_p: u64 = 0u64
+        let r_p: u64 = 0u64
+        while r_p + 4u64 <= n_reads {
+            if (r_p & 1023u64) == 0u64 { out.clear() }
+            fmt_k9(mut k0, bench_rng(mut rng) % n_keys)
+            fmt_k9(mut k1, bench_rng(mut rng) % n_keys)
+            fmt_k9(mut k2, bench_rng(mut rng) % n_keys)
+            fmt_k9(mut k3, bench_rng(mut rng) % n_keys)
+            let h0 = redblood.compact.hash_key_bytes(k0)
+            let h1 = redblood.compact.hash_key_bytes(k1)
+            let h2 = redblood.compact.hash_key_bytes(k2)
+            let h3 = redblood.compact.hash_key_bytes(k3)
+            hits_p = hits_p + tbl.get4_pipelined_resp(k0, h0, k1, h1, k2, h2, k3, h3, mut out)
+            r_p = r_p + 4u64
+        }
+        let dt_p = std.sys.Clock.now() - t1p
+        let ns_p = if r_p > 0u64 { dt_p / r_p } else { 0u64 }
+        let mops_p = if dt_p > 0u64 { (r_p * 1000u64) / dt_p } else { 0u64 }
+
+        // Random in-place SET overwrite
+        rng = 0x123456789abcdef1u64
+        let t_set = std.sys.Clock.now()
+        for _ in 0..n_reads {
+            let idx = bench_rng(mut rng) % n_keys
+            fmt_k9(mut kbuf, idx)
+            fmt_v16(mut vbuf, idx ^ 85u64)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            tbl.set(kbuf, kh, vbuf, 1u64)
+        }
+        let dt_s = std.sys.Clock.now() - t_set
+        let ns_s = if n_reads > 0u64 { dt_s / n_reads } else { 0u64 }
+        let mops_s = if dt_s > 0u64 { (n_reads * 1000u64) / dt_s } else { 0u64 }
+
+        let msg = "  [2] Bucket14Table (128B F14)     | load=${load_ms}ms | GET=${ns_op}ns (${mops}M/s) | pipe4GET=${ns_p}ns (${mops_p}M/s) | randSET=${ns_s}ns (${mops_s}M/s) | total=${bpk}B/k (ovh=${ovh}B/k) | hits=${hits}/${hits_p}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // 2b. SegmentedBucket14 (Extendible Hashing @align(128) 256-bucket segments — ZERO 2x doubling sawtooth!)
+    {
+        let tbl = redblood.segmented_table.SegmentedBucket14.new()
+        let t0 = std.sys.Clock.now()
+        for i in 0..n_keys {
+            fmt_k9(mut kbuf, i)
+            fmt_v16(mut vbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let _ = tbl.set_str_accounting(kbuf, kh, vbuf, false, 1u64)
+        }
+        let load_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        let approx = tbl.approx_bytes()
+        let bpk = approx / n_keys
+        let ovh = if bpk > 25u64 { bpk - 25u64 } else { 0u64 }
+
+        // Scalar random GET
+        let rng: u64 = 0x123456789abcdef1u64
+        let t1 = std.sys.Clock.now()
+        let hits: u64 = 0u64
+        for r in 0..n_reads {
+            if (r & 1023u64) == 0u64 { out.clear() }
+            fmt_k9(mut kbuf, bench_rng(mut rng) % n_keys)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let (st, _) = tbl.fast_get_resp(kbuf, kh, 0u8, 0u64, mut out)
+            if st == 1u8 { hits = hits + 1u64 }
+        }
+        let dt_ns = std.sys.Clock.now() - t1
+        let ns_op = if n_reads > 0u64 { dt_ns / n_reads } else { 0u64 }
+        let mops = if dt_ns > 0u64 { (n_reads * 1000u64) / dt_ns } else { 0u64 }
+
+        // 8-way pipelined GET
+        let bkeys8 = Vec.with_capacity<Vec<u8>>(8u64)
+        let bhash8 = Vec.with_capacity<u64>(8u64)
+        for _ in 0..8u64 { bkeys8.push(Vec.with_capacity<u8>(16u64)); bhash8.push(0u64) }
+        rng = 0x123456789abcdef1u64
+        let t1p8 = std.sys.Clock.now()
+        let hits8: u64 = 0u64
+        let r8: u64 = 0u64
+        while r8 + 8u64 <= n_reads {
+            if (r8 & 1023u64) == 0u64 { out.clear() }
+            for j in 0..8u64 {
+                fmt_k9(mut bkeys8[j], bench_rng(mut rng) % n_keys)
+                bhash8[j] = redblood.compact.hash_key_bytes(bkeys8[j])
+            }
+            hits8 = hits8 + tbl.get8_pipelined_resp(bkeys8, bhash8, mut out)
+            r8 = r8 + 8u64
+        }
+        let dt_p8 = std.sys.Clock.now() - t1p8
+        let ns_p8 = if r8 > 0u64 { dt_p8 / r8 } else { 0u64 }
+        let mops_p8 = if dt_p8 > 0u64 { (r8 * 1000u64) / dt_p8 } else { 0u64 }
+
+        // 16-way pipelined GET
+        let bkeys16 = Vec.with_capacity<Vec<u8>>(16u64)
+        let bhash16 = Vec.with_capacity<u64>(16u64)
+        for _ in 0..16u64 { bkeys16.push(Vec.with_capacity<u8>(16u64)); bhash16.push(0u64) }
+        rng = 0x123456789abcdef1u64
+        let t1p16 = std.sys.Clock.now()
+        let hits16: u64 = 0u64
+        let r16: u64 = 0u64
+        while r16 + 16u64 <= n_reads {
+            if (r16 & 1023u64) == 0u64 { out.clear() }
+            for j in 0..16u64 {
+                fmt_k9(mut bkeys16[j], bench_rng(mut rng) % n_keys)
+                bhash16[j] = redblood.compact.hash_key_bytes(bkeys16[j])
+            }
+            hits16 = hits16 + tbl.get16_pipelined_resp(bkeys16, bhash16, mut out)
+            r16 = r16 + 16u64
+        }
+        let dt_p16 = std.sys.Clock.now() - t1p16
+        let ns_p16 = if r16 > 0u64 { dt_p16 / r16 } else { 0u64 }
+        let mops_p16 = if dt_p16 > 0u64 { (r16 * 1000u64) / dt_p16 } else { 0u64 }
+
+        // Random SET
+        rng = 0x123456789abcdef1u64
+        let t_s = std.sys.Clock.now()
+        for _ in 0..n_reads {
+            let idx = bench_rng(mut rng) % n_keys
+            fmt_k9(mut kbuf, idx)
+            fmt_v16(mut vbuf, idx ^ 85u64)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let _ = tbl.set_str_accounting(kbuf, kh, vbuf, false, 1u64)
+        }
+        let dt_s = std.sys.Clock.now() - t_s
+        let ns_s = if n_reads > 0u64 { dt_s / n_reads } else { 0u64 }
+
+        let msg = "  [2b] SegmentedBucket14 (@128B)   | load=${load_ms}ms (splits=${tbl.splits}) | GET=${ns_op}ns (${mops}M/s) | pipe8=${ns_p8}ns (${mops_p8}M/s) | pipe16=${ns_p16}ns (${mops_p16}M/s) | SET=${ns_s}ns | total=${bpk}B/k (ovh=${ovh}B/k) | hits=${hits}/${hits8}/${hits16}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // 2. CacheBucketTable (F14/Dash co-located 16-slot buckets + packed arena)
+    {
+        let tbl = redblood.compact_table.CacheBucketTable.new()
+        let t0 = std.sys.Clock.now()
+        for i in 0..n_keys {
+            fmt_k9(mut kbuf, i)
+            fmt_v16(mut vbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            tbl.set(kbuf, kh, vbuf, 1u64)
+        }
+        let load_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        let st_load = tbl.stats()
+        let bpk = st_load.approx_total_bytes / n_keys
+        let ovh = if bpk > 25u64 { bpk - 25u64 } else { 0u64 }
+
+        let rng: u64 = 0x123456789abcdef1u64
+        let t1 = std.sys.Clock.now()
+        let hits: u64 = 0u64
+        for r in 0..n_reads {
+            if (r & 1023u64) == 0u64 { out.clear() }
+            let idx = bench_rng(mut rng) % n_keys
+            fmt_k9(mut kbuf, idx)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            if tbl.get_write_resp(kbuf, kh, mut out) { hits = hits + 1u64 }
+        }
+        let dt_ns = std.sys.Clock.now() - t1
+        let ns_op = if n_reads > 0u64 { dt_ns / n_reads } else { 0u64 }
+        let mops = if dt_ns > 0u64 { (n_reads * 1000u64) / dt_ns } else { 0u64 }
+        let st_p = tbl.stats()
+        let probes_x100 = if st_p.lookups > 0u64 { (st_p.total_probes * 100u64) / st_p.lookups } else { 0u64 }
+        let churn_n = n_keys / 5u64
+        let t2 = std.sys.Clock.now()
+        for i in 0..churn_n {
+            fmt_k9(mut kbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let _ = tbl.del(kbuf, kh)
+        }
+        for i in 0..churn_n {
+            fmt_k9(mut kbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let vbig = std.bytes.of_str("churn-grown-value-0123456789abcdef")
+            tbl.set(kbuf, kh, vbig, 2u64)
+        }
+        let churn_ms = (std.sys.Clock.now() - t2) / 1000000u64
+        let st_c = tbl.stats()
+        let msg = "  [2] CacheBucketTable (F14-style) | load=${load_ms}ms | randGET=${ns_op}ns/op (${mops}M/s) | total=${bpk}B/k (ovh=${ovh}B/k) | probes=${probes_x100}/100 | churn=${churn_ms}ms dead=${st_c.dead_bytes}B hits=${hits}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // 3. SlabArenaSwiss (NEON SwissTable + 32/64/128/256B O(1) free-list slabs)
+    {
+        let tbl = redblood.compact_table.SlabArenaSwiss.new()
+        let t0 = std.sys.Clock.now()
+        for i in 0..n_keys {
+            fmt_k9(mut kbuf, i)
+            fmt_v16(mut vbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            tbl.set(kbuf, kh, vbuf, 1u64)
+        }
+        let load_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        let st_load = tbl.stats()
+        let bpk = st_load.approx_total_bytes / n_keys
+        let ovh = if bpk > 25u64 { bpk - 25u64 } else { 0u64 }
+
+        let rng: u64 = 0x123456789abcdef1u64
+        let t1 = std.sys.Clock.now()
+        let hits: u64 = 0u64
+        for r in 0..n_reads {
+            if (r & 1023u64) == 0u64 { out.clear() }
+            let idx = bench_rng(mut rng) % n_keys
+            fmt_k9(mut kbuf, idx)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            if tbl.get_write_resp(kbuf, kh, mut out) { hits = hits + 1u64 }
+        }
+        let dt_ns = std.sys.Clock.now() - t1
+        let ns_op = if n_reads > 0u64 { dt_ns / n_reads } else { 0u64 }
+        let mops = if dt_ns > 0u64 { (n_reads * 1000u64) / dt_ns } else { 0u64 }
+        let st_p = tbl.stats()
+        let probes_x100 = if st_p.lookups > 0u64 { (st_p.total_probes * 100u64) / st_p.lookups } else { 0u64 }
+
+        // Churn test: 20% delete + 20% variable-length overwrite (0 compactions!)
+        let churn_n = n_keys / 5u64
+        let t2 = std.sys.Clock.now()
+        for i in 0..churn_n {
+            fmt_k9(mut kbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let _ = tbl.del(kbuf, kh)
+        }
+        for i in 0..churn_n {
+            fmt_k9(mut kbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf)
+            let vbig = std.bytes.of_str("churn-grown-value-0123456789abcdef")
+            tbl.set(kbuf, kh, vbig, 2u64)
+        }
+        let churn_ms = (std.sys.Clock.now() - t2) / 1000000u64
+        let st_c = tbl.stats()
+        let msg = "  [3] SlabArenaSwiss (O(1) slabs)  | load=${load_ms}ms | randGET=${ns_op}ns/op (${mops}M/s) | total=${bpk}B/k (ovh=${ovh}B/k) | probes=${probes_x100}/100 | churn=${churn_ms}ms free=${st_c.dead_bytes}B hits=${hits}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn run_native_storage_bench(n_keys: u64, reads_per_core: u64) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let ncores = std.tasks.Tasks.width()
+    let workers = if ncores == 0u64 { 1u64 } else { ncores }
+    let per_shard_keys = n_keys / workers
+    let hdr = "=== Redblood v6 Native Multi-Core Randomized Storage Benchmark (${workers} cores, ${n_keys} total keys, 25B payload, validated) ===\n"
+    let _ = try { std.sys.Stdio.write_out(hdr)?; true } catch { std.sys.IoError { .. } => false }
+
+    // Measure pure validated randomized 32-way pipelined GETs on @align(128) InlineSegBucket4 (excluding preload time!)
+    let total_hits: u64 = 0u64
+    let total_bytes_out: u64 = 0u64
+    let max_lookup_ns: u64 = 0u64
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(u64, u64, u64), std.tasks.NoError>>()
+        for wid in 0..workers {
+            let t = fork {
+                let tbl = redblood.inline_table.InlineSegBucket4.new()
+                let kbuf = Vec.with_capacity<u8>(16u64)
+                let vbuf = Vec.with_capacity<u8>(24u64)
+                let base = wid * per_shard_keys
+                for i in 0..per_shard_keys {
+                    fmt_k9(mut kbuf, base + i)
+                    fmt_v16(mut vbuf, base + i)
+                    let kh = redblood.compact.hash_key_bytes(kbuf)
+                    let _ = tbl.set_str_accounting(kbuf, kh, vbuf, 1u64, redblood.inline_table.SET_FLAG_ALLOW_INLINE)
+                }
+                let bkeys32 = Vec.with_capacity<Vec<u8>>(32u64)
+                let bhash32 = Vec.with_capacity<u64>(32u64)
+                for _ in 0..32u64 { bkeys32.push(Vec.with_capacity<u8>(16u64)); bhash32.push(0u64) }
+                let out = std.bytes.Bytes.with_capacity(65536u64)
+                let rng = 0x9e3779b97f4a7c15u64 ^ ((wid + 1u64).wrapping_mul(0xbf58476d1ce4e5b9u64))
+                let hits: u64 = 0u64
+                let bytes_acc: u64 = 0u64
+                let t_start = std.sys.Clock.now()
+                let r: u64 = 0u64
+                while r + 32u64 <= reads_per_core {
+                    if (r & 1023u64) == 0u64 {
+                        bytes_acc = bytes_acc + out.len()
+                        out.clear()
+                    }
+                    for j in 0..32u64 {
+                        fmt_k9(mut bkeys32[j], base + (bench_rng(mut rng) % per_shard_keys))
+                        bhash32[j] = redblood.compact.hash_key_bytes(bkeys32[j])
+                    }
+                    hits = hits + tbl.get32_pipelined_resp(bkeys32, bhash32, mut out)
+                    r = r + 32u64
+                }
+                let dt = std.sys.Clock.now() - t_start
+                bytes_acc = bytes_acc + out.len()
+                (hits, bytes_acc, dt)
+            }
+            tasks.push_linear(move t)
+        }
+        Vec.drain_with(move tasks) { move t =>
+            let (h, b, dt) = std.tasks.Task.join_ok(move t)
+            total_hits = total_hits + h
+            total_bytes_out = total_bytes_out + b
+            if dt > max_lookup_ns { max_lookup_ns = dt }
+        }
+    }
+    let ops_s = if max_lookup_ns > 0u64 { (total_hits * 1000000000u64) / max_lookup_ns } else { 0u64 }
+    let mops = ops_s / 1000000u64
+    let msg = "  InlineSegBucket4 pipe32 10-core randGET (keygen+hash+RESP2, excl. load): ${ops_s} ops/s (${mops}M/s, hits=${total_hits}, resp_bytes=${total_bytes_out})\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+
+    // Part B: Isolate actual storage+WyHash+key-verify+RESP2 engine speed from `fmt_k9` div/mod loop
+    // using a pre-generated randomized query key pool (65,536 distinct random keys per core = 655K query pool, live WyHash every op!)
+    let total_hits2: u64 = 0u64
+    let total_bytes2: u64 = 0u64
+    let max_ns2: u64 = 0u64
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(u64, u64, u64), std.tasks.NoError>>()
+        for wid in 0..workers {
+            let t = fork {
+                let tbl = redblood.inline_table.InlineSegBucket4.new()
+                let kbuf = Vec.with_capacity<u8>(16u64)
+                let vbuf = Vec.with_capacity<u8>(24u64)
+                let base = wid * per_shard_keys
+                for i in 0..per_shard_keys {
+                    fmt_k9(mut kbuf, base + i)
+                    fmt_v16(mut vbuf, base + i)
+                    let kh = redblood.compact.hash_key_bytes(kbuf)
+                    let _ = tbl.set_str_accounting(kbuf, kh, vbuf, 1u64, redblood.inline_table.SET_FLAG_ALLOW_INLINE)
+                }
+                let qpool_n: u64 = 65536u64
+                let qpool = Vec.with_capacity<Vec<u8>>(qpool_n)
+                let rng = 0x517cc1b727220a95u64 ^ ((wid + 1u64).wrapping_mul(0x9e3779b97f4a7c15u64))
+                for _ in 0..qpool_n {
+                    let kb = Vec.with_capacity<u8>(16u64)
+                    fmt_k9(mut kb, base + (bench_rng(mut rng) % per_shard_keys))
+                    qpool.push(move kb)
+                }
+                let bhash32 = Vec.with_capacity<u64>(32u64)
+                for _ in 0..32u64 { bhash32.push(0u64) }
+                let out = std.bytes.Bytes.with_capacity(65536u64)
+                let hits: u64 = 0u64
+                let bytes_acc: u64 = 0u64
+                let qmask = qpool_n - 1u64
+                let t_start = std.sys.Clock.now()
+                let r: u64 = 0u64
+                while r + 32u64 <= reads_per_core {
+                    if (r & 1023u64) == 0u64 {
+                        bytes_acc = bytes_acc + out.len()
+                        out.clear()
+                    }
+                    let qoff = r & qmask
+                    let qslice = qpool[qoff..qoff + 32u64]
+                    for j in 0..32u64 {
+                        bhash32[j] = redblood.compact.hash_key_bytes(qslice[j])
+                    }
+                    hits = hits + tbl.get32_pipelined_resp(qslice, bhash32, mut out)
+                    r = r + 32u64
+                }
+                let dt = std.sys.Clock.now() - t_start
+                bytes_acc = bytes_acc + out.len()
+                (hits, bytes_acc, dt)
+            }
+            tasks.push_linear(move t)
+        }
+        Vec.drain_with(move tasks) { move t =>
+            let (h, b, dt) = std.tasks.Task.join_ok(move t)
+            total_hits2 = total_hits2 + h
+            total_bytes2 = total_bytes2 + b
+            if dt > max_ns2 { max_ns2 = dt }
+        }
+    }
+    let ops_s2 = if max_ns2 > 0u64 { (total_hits2 * 1000000000u64) / max_ns2 } else { 0u64 }
+    let mops2 = ops_s2 / 1000000u64
+    let msg2 = "  InlineSegBucket4 pipe32 10-core randGET (live WyHash+keyEq+RESP2, pre-gen keys): ${ops_s2} ops/s (${mops2}M/s, hits=${total_hits2}, resp_bytes=${total_bytes2})\n"
+    let _ = try { std.sys.Stdio.write_out(msg2)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1u64 && args[0] == "--bench-core" {
+            run_core_bench()
+            return 0u8
+        }
+        if args.len() >= 1u64 && args[0] == "--bench-native" {
+            let nk: u64 = if args.len() >= 2u64 {
+                try { std.num.parse_u64(args[1])? } catch { std.Malformed { .. } | std.Overflow => 1000000u64 }
+            } else {
+                1000000u64
+            }
+            let rpc: u64 = if args.len() >= 3u64 {
+                try { std.num.parse_u64(args[2])? } catch { std.Malformed { .. } | std.Overflow => 5000000u64 }
+            } else {
+                5000000u64
+            }
+            run_native_storage_bench(nk, rpc)
+            return 0u8
+        }
+        if args.len() >= 1u64 && args[0] == "--bench-sync" {
+            let nk: u64 = if args.len() >= 2u64 {
+                try { std.num.parse_u64(args[1])? } catch { std.Malformed { .. } | std.Overflow => 1000000u64 }
+            } else {
+                1000000u64
+            }
+            let ops_c: u64 = if args.len() >= 3u64 {
+                try { std.num.parse_u64(args[2])? } catch { std.Malformed { .. } | std.Overflow => 200000u64 }
+            } else {
+                200000u64
+            }
+            redblood.sync_bench.run_sync_experiment(nk, ops_c)
+            return 0u8
+        }
+        if args.len() >= 1u64 && args[0] == "--bench-v6" {
+            let nk: u64 = if args.len() >= 2u64 {
+                try { std.num.parse_u64(args[1])? } catch { std.Malformed { .. } | std.Overflow => 10000000u64 }
+            } else {
+                10000000u64
+            }
+            let nr: u64 = if args.len() >= 3u64 {
+                try { std.num.parse_u64(args[2])? } catch { std.Malformed { .. } | std.Overflow => 3000000u64 }
+            } else {
+                3000000u64
+            }
+            redblood.v6_tables.run_v6_architecture_shootout(nk, nr)
+            return 0u8
+        }
+        if args.len() >= 1u64 && args[0] == "--bench-tables" {
+            let nk: u64 = if args.len() >= 2u64 {
+                try { std.num.parse_u64(args[1])? } catch { std.Malformed { .. } | std.Overflow => 1000000u64 }
+            } else {
+                1000000u64
+            }
+            let nr: u64 = if args.len() >= 3u64 {
+                try { std.num.parse_u64(args[2])? } catch { std.Malformed { .. } | std.Overflow => 2000000u64 }
+            } else {
+                2000000u64
+            }
+            run_tables_bench(nk, nr)
+            return 0u8
+        }
+        let .Some(cfg) = parse_args(args) else {
+            return if args.contains("-h") || args.contains("--help") { 0u8 } else { 2u8 }
+        }
+        try {
+            redblood.server.serve_forever(cfg)?
+            0u8
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("redblood: I/O error on '$path'")
+                1u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("redblood: invalid bind host address")
+                1u8
+            },
+            redblood.snapshot.SnapshotError.BadMagic => {
+                std.sys.Stdio.eprintln("redblood: RDB snapshot has invalid magic header")
+                1u8
+            },
+            redblood.snapshot.SnapshotError.UnsupportedVersion => {
+                std.sys.Stdio.eprintln("redblood: RDB snapshot has unsupported format version")
+                1u8
+            },
+            redblood.snapshot.SnapshotError.Truncated => {
+                std.sys.Stdio.eprintln("redblood: RDB snapshot is truncated or malformed")
+                1u8
+            },
+            redblood.snapshot.SnapshotError.CorruptedChecksum => {
+                std.sys.Stdio.eprintln("redblood: RDB snapshot CRC32C checksum mismatch (file corrupted)")
+                1u8
+            },
+        }
+    }
+}

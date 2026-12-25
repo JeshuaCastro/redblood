@@ -1,0 +1,2286 @@
+namespace redblood.shard
+
+pub const NUM_SHARDS: u64 = 64u64
+pub const SHARD_LOCKFREE: u64 = 255u64
+pub const SHARD_GLOBAL: u64 = 254u64
+/// A batch stops once it has queued this many reply bytes; the caller resumes it later.
+pub const REPLY_LIMIT: u64 = 67108864u64
+
+@inline(always)
+@overflow(wrap)
+pub fn shard_for_hash(h: u64) -> u64 {
+    (h >> 8u64) & 63u64
+}
+
+@inline
+pub fn shard_for_key(key: [u8], seed: redblood.compact.HashSeed) -> u64 {
+    shard_for_hash(redblood.compact.hash_key_seeded(key, seed))
+}
+
+@derive(Copy)
+pub struct ParsedFrame {
+    pub key_hash: u64,
+    pub frame_start: u32,
+    pub frame_end: u32,
+    pub k_start: u32,
+    pub k_end: u32,
+    pub v_start: u32,
+    pub v_end: u32,
+    pub span_start: u32,
+    pub span_len: u32,
+    pub op: u8,
+    pub shard_id: u8,
+    pub is_resp: bool,
+}
+
+/// Cross-connection microbatch frame (tagged with owning `conn_idx` inside a worker's ready batch).
+@derive(Copy)
+pub struct XFrame {
+    pub key_hash: u64,
+    pub frame_start: u32,
+    pub frame_end: u32,
+    pub k_start: u32,
+    pub k_end: u32,
+    pub v_start: u32,
+    pub v_end: u32,
+    pub conn_idx: u16,
+    pub op: u8,
+    pub shard_id: u8,
+}
+
+/// Reusable per-worker scratch buffers for zero-alloc shard-bucketed vectorized SoA batching.
+pub struct BatchScratch {
+    pub counts: Vec<u64>,
+    pub offsets: Vec<u64>,
+    pub order: Vec<u64>,
+    pub reply_off: Vec<u64>,
+    pub reply_len: Vec<u64>,
+    pub reply_buf: std.bytes.Bytes,
+    pub s_ks: Vec<u64>,
+    pub s_ke: Vec<u64>,
+    pub s_vs: Vec<u64>,
+    pub s_ve: Vec<u64>,
+    pub s_h: Vec<u64>,
+    pub s_op: Vec<u8>,
+    pub p_ks: Vec<u32>,
+    pub p_ke: Vec<u32>,
+    pub p_vs: Vec<u32>,
+    pub p_ve: Vec<u32>,
+    pub p_h: Vec<u64>,
+    pub p_sid: Vec<u8>,
+    pub p_op: Vec<u8>,
+    pub shard_offset: u64,
+}
+
+pub fn BatchScratch.new() -> BatchScratch {
+    let counts = Vec.with_capacity<u64>(NUM_SHARDS)
+    let offsets = Vec.with_capacity<u64>(NUM_SHARDS)
+    for _ in 0..NUM_SHARDS {
+        counts.push(0u64)
+        offsets.push(0u64)
+    }
+    BatchScratch {
+        counts: move counts,
+        offsets: move offsets,
+        order: Vec.with_capacity<u64>(4096u64),
+        reply_off: Vec.with_capacity<u64>(4096u64),
+        reply_len: Vec.with_capacity<u64>(4096u64),
+        reply_buf: std.bytes.Bytes.with_capacity(131072u64),
+        s_ks: Vec.with_capacity<u64>(4096u64),
+        s_ke: Vec.with_capacity<u64>(4096u64),
+        s_vs: Vec.with_capacity<u64>(4096u64),
+        s_ve: Vec.with_capacity<u64>(4096u64),
+        s_h: Vec.with_capacity<u64>(4096u64),
+        s_op: Vec.with_capacity<u8>(4096u64),
+        p_ks: Vec.with_capacity<u32>(4096u64),
+        p_ke: Vec.with_capacity<u32>(4096u64),
+        p_vs: Vec.with_capacity<u32>(4096u64),
+        p_ve: Vec.with_capacity<u32>(4096u64),
+        p_h: Vec.with_capacity<u64>(4096u64),
+        p_sid: Vec.with_capacity<u8>(4096u64),
+        p_op: Vec.with_capacity<u8>(4096u64),
+        shard_offset: 0u64,
+    }
+}
+
+@inline
+fn BatchScratch.ensure_parse_len(mut sc: BatchScratch, need: u64) {
+    if need > sc.p_ks.len() {
+        let add = need - sc.p_ks.len()
+        sc.p_ks.reserve(add); sc.p_ke.reserve(add); sc.p_vs.reserve(add); sc.p_ve.reserve(add)
+        sc.p_h.reserve(add); sc.p_sid.reserve(add); sc.p_op.reserve(add)
+        for _ in 0..add {
+            sc.p_ks.push(0u32); sc.p_ke.push(0u32); sc.p_vs.push(0u32); sc.p_ve.push(0u32)
+            sc.p_h.push(0u64); sc.p_sid.push(0u8); sc.p_op.push(0u8)
+        }
+    }
+}
+
+/// High-water-mark grow: eliminates 12,000+ redundant `clear` + `push(0)` calls on every batch!
+@inline
+fn BatchScratch.ensure_get_len(mut sc: BatchScratch, n: u64) {
+    if n > sc.order.len() {
+        let add = n - sc.order.len()
+        sc.order.reserve(add)
+        for _ in 0..add { sc.order.push(0u64) }
+    }
+    if n > sc.reply_off.len() {
+        let add = n - sc.reply_off.len()
+        sc.reply_off.reserve(add)
+        for _ in 0..add { sc.reply_off.push(0u64) }
+    }
+    if n > sc.reply_len.len() {
+        let add = n - sc.reply_len.len()
+        sc.reply_len.reserve(add)
+        for _ in 0..add { sc.reply_len.push(0u64) }
+    }
+    if n > sc.s_ks.len() {
+        let add = n - sc.s_ks.len()
+        sc.s_ks.reserve(add); sc.s_ke.reserve(add); sc.s_h.reserve(add)
+        for _ in 0..add {
+            sc.s_ks.push(0u64); sc.s_ke.push(0u64); sc.s_h.push(0u64)
+        }
+    }
+}
+
+@inline
+fn BatchScratch.ensure_full_len(mut sc: BatchScratch, n: u64) {
+    sc.ensure_get_len(n)
+    if n > sc.s_vs.len() {
+        let add = n - sc.s_vs.len()
+        sc.s_vs.reserve(add); sc.s_ve.reserve(add); sc.s_op.reserve(add)
+        for _ in 0..add {
+            sc.s_vs.push(0u64); sc.s_ve.push(0u64); sc.s_op.push(0u8)
+        }
+    }
+}
+
+/// 64-way WyHash lock-striped concurrent Redis store.
+pub linear struct ShardedStore {
+    pub shards: Vec<std.sync.Shared<std.sync.Mutex<redblood.store.Store>>>,
+    /// One lock per worker, held while that worker runs a batch. Nobody else wants it, except a
+    /// transaction or multi-key command, which takes them all to run alone.
+    /// Lock order: gates, then the log, then shards.
+    pub gates: Vec<std.sync.Shared<std.sync.Mutex<u64>>>,
+    /// The worker this handle belongs to.
+    pub worker: u64,
+    pub has_max_memory: bool,
+    pub seed: redblood.compact.HashSeed,
+}
+
+pub fn ShardedStore.new() -> ShardedStore {
+    ShardedStore.with_limits(0u64, redblood.store.EvictionPolicy.NoEviction)
+}
+
+/// Create a 64-shard store with a total `max_memory` cap (distributed per shard) and eviction policy.
+pub fn ShardedStore.with_limits(max_memory: u64, policy: redblood.store.EvictionPolicy) -> ShardedStore {
+    ShardedStore.with_seed(redblood.compact.HashSeed.fixed(), max_memory, policy, 1u64)
+}
+
+pub fn ShardedStore.with_seed(seed: redblood.compact.HashSeed, max_memory: u64, policy: redblood.store.EvictionPolicy, workers: u64) -> ShardedStore {
+    let per_shard = max_memory / NUM_SHARDS
+    let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<redblood.store.Store>>>()
+    for _ in 0..NUM_SHARDS {
+        let st = redblood.store.Store.with_seed(seed)
+        st.max_memory = per_shard
+        st.kv.tight = per_shard > 0u64
+        st.eviction_policy = policy
+        shards.push_linear(std.sync.Shared.new_mutex(move st))
+    }
+    let gates = Vec.new_linear<std.sync.Shared<std.sync.Mutex<u64>>>()
+    for _ in 0..std.num.max(workers, 1u64) { gates.push_linear(std.sync.Shared.new_mutex(0u64)) }
+    ShardedStore { shards: move shards, gates: move gates, worker: 0u64, has_max_memory: max_memory > 0u64, seed }
+}
+
+/// Runs `body` while no worker is inside a batch, so other clients see all of its effects or none.
+/// Callers must not hold their own gate.
+pub fn ShardedStore.with_all_gates(s: ShardedStore, body: || -> () from { body }) {
+    s.lock_gates_from(0u64, body)
+}
+
+/// Runs `body` as this handle's worker.
+@inline(always)
+pub fn ShardedStore.with_own_gate(s: ShardedStore, body: || -> () from { body }) {
+    std.sync.Shared.with_mutex(s.gates.view_linear()[s.worker]) { mut _ => body() }
+}
+
+fn ShardedStore.lock_gates_from(s: ShardedStore, i: u64, body: || -> () from { body }) {
+    let gates = s.gates.view_linear()
+    if i == gates.len() {
+        body()
+        return
+    }
+    std.sync.Shared.with_mutex(gates[i]) { mut _ => s.lock_gates_from(i + 1u64, body) }
+}
+
+/// A handle to the same data for `worker`.
+pub fn ShardedStore.share(s: ShardedStore, worker: u64) -> ShardedStore {
+    let out = Vec.new_linear<std.sync.Shared<std.sync.Mutex<redblood.store.Store>>>()
+    let v = s.shards.view_linear()
+    for i in 0..v.len() {
+        out.push_linear(v[i].share())
+    }
+    let gates = Vec.new_linear<std.sync.Shared<std.sync.Mutex<u64>>>()
+    let g = s.gates.view_linear()
+    for i in 0..g.len() { gates.push_linear(g[i].share()) }
+    ShardedStore { shards: move out, gates: move gates, worker, has_max_memory: s.has_max_memory, seed: s.seed }
+}
+
+pub fn ShardedStore.release(move s: ShardedStore) {
+    let ShardedStore { shards, gates, .. } = move s
+    Vec.drain_with(move gates) { move g => std.sync.Shared.release_mutex(move g) }
+    Vec.drain_with(move shards) { move sh =>
+        std.sync.Shared.release_mutex(move sh)
+    }
+}
+
+/// Classify a command into:
+/// - `SHARD_LOCKFREE` (255): needs no shard lock (PING, ECHO, COMMAND, CONFIG)
+/// - `0..63`: single-key command routed to `wyhash(key) & 63`
+/// - `SHARD_GLOBAL` (254): multi-key or database-wide command
+@inline
+pub fn classify_cmd(buf: [u8], spans: [redblood.resp.Span], seed: redblood.compact.HashSeed) -> u64 {
+    let argc = spans.len()
+    if argc == 0u64 {
+        return SHARD_LOCKFREE
+    }
+    let cmd = buf[spans[0].start..spans[0].end]
+    let lead = redblood.resp.first_upper_byte(cmd)
+
+    // Ultra-fast checks for the 95% hot commands
+    if lead == 71u8 {
+        if redblood.resp.eq3_upper(cmd, 71u8, 69u8, 84u8) && argc == 2u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        if argc >= 2u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        return SHARD_LOCKFREE
+    }
+    if lead == 83u8 {
+        if redblood.resp.eq3_upper(cmd, 83u8, 69u8, 84u8) && argc >= 3u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        if redblood.resp.ascii_upper_eq(cmd, "SCAN")
+            || redblood.resp.ascii_upper_eq(cmd, "SUNION")
+            || redblood.resp.ascii_upper_eq(cmd, "SINTER")
+            || redblood.resp.ascii_upper_eq(cmd, "SDIFF")
+        {
+            return SHARD_GLOBAL
+        }
+        if argc >= 2u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        return SHARD_GLOBAL
+    }
+    if lead == 80u8 {
+        if redblood.resp.eq4_upper(cmd, 80u8, 73u8, 78u8, 71u8) {
+            return SHARD_LOCKFREE
+        }
+        if argc >= 2u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        return SHARD_GLOBAL
+    }
+    if lead == 73u8 {
+        if redblood.resp.ascii_upper_eq(cmd, "INFO") {
+            return SHARD_GLOBAL
+        }
+        if argc >= 2u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        return SHARD_GLOBAL
+    }
+    if lead == 68u8 {
+        if redblood.resp.ascii_upper_eq(cmd, "DBSIZE") {
+            return SHARD_GLOBAL
+        }
+        if redblood.resp.eq3_upper(cmd, 68u8, 69u8, 76u8) {
+            if argc == 2u64 {
+                return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+            }
+            return SHARD_GLOBAL
+        }
+        if argc >= 2u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        return SHARD_GLOBAL
+    }
+    if lead == 69u8 {
+        if redblood.resp.eq4_upper(cmd, 69u8, 67u8, 72u8, 79u8) {
+            return SHARD_LOCKFREE
+        }
+        if redblood.resp.ascii_upper_eq(cmd, "EXISTS") {
+            if argc == 2u64 {
+                return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+            }
+            return SHARD_GLOBAL
+        }
+        if argc >= 2u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        return SHARD_GLOBAL
+    }
+    if lead == 77u8 || lead == 70u8 || lead == 75u8 || lead == 85u8 {
+        // MEMORY USAGE <key> routes directly to key's shard; MGET/MSET/FLUSH/KEYS/UNLINK multi-key -> global
+        if lead == 77u8 && argc >= 3u64 && redblood.resp.ascii_upper_eq(cmd, "MEMORY") {
+            return shard_for_key(buf[spans[2].start..spans[2].end], seed)
+        }
+        if lead == 85u8 && argc == 2u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        return SHARD_GLOBAL
+    }
+    if lead == 82u8 {
+        if redblood.resp.ascii_upper_eq(cmd, "RENAME") || redblood.resp.ascii_upper_eq(cmd, "RENAMENX") {
+            return SHARD_GLOBAL
+        }
+        if argc >= 2u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        return SHARD_GLOBAL
+    }
+    if lead == 67u8 {
+        if redblood.resp.ascii_upper_eq(cmd, "CONFIG") {
+            return SHARD_GLOBAL
+        }
+        return SHARD_LOCKFREE
+    }
+    if lead == 84u8 {
+        if redblood.resp.eq4_upper(cmd, 84u8, 73u8, 77u8, 69u8) {
+            return SHARD_LOCKFREE
+        }
+        if argc >= 2u64 {
+            return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+        }
+        return SHARD_GLOBAL
+    }
+    // A, H, L, Z are all single-key commands keyed on argv[1]
+    if argc >= 2u64 {
+        return shard_for_key(buf[spans[1].start..spans[1].end], seed)
+    }
+    SHARD_GLOBAL
+}
+
+/// Execute a lock-free command (`PING`, `ECHO`, `COMMAND`, `CONFIG`, `TIME`) directly into `out`.
+fn exec_lockfree(buf: [u8], spans: [redblood.resp.Span], mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    let argc = spans.len()
+    if argc == 0u64 { return }
+    let cmd = buf[spans[0].start..spans[0].end]
+    let lead = redblood.resp.first_upper_byte(cmd)
+    if lead == 80u8 && redblood.resp.eq4_upper(cmd, 80u8, 73u8, 78u8, 71u8) {
+        if argc == 1u64 {
+            redblood.resp.write_pong(mut out)
+        } else if argc == 2u64 {
+            redblood.resp.write_bulk(buf[spans[1].start..spans[1].end], mut out)
+        } else {
+            redblood.resp.write_error("ERR wrong number of arguments for 'ping' command", mut out)
+        }
+        return
+    }
+    if lead == 69u8 && redblood.resp.eq4_upper(cmd, 69u8, 67u8, 72u8, 79u8) {
+        if argc == 2u64 {
+            redblood.resp.write_bulk(buf[spans[1].start..spans[1].end], mut out)
+        } else {
+            redblood.resp.write_error("ERR wrong number of arguments for 'echo' command", mut out)
+        }
+        return
+    }
+    if lead == 67u8 {
+        if redblood.resp.ascii_upper_eq(cmd, "COMMAND") {
+            redblood.resp.write_array_len(0u64, mut out)
+            return
+        }
+        if redblood.resp.ascii_upper_eq(cmd, "CONFIG") {
+            if argc >= 2u64 && redblood.resp.ascii_upper_eq(buf[spans[1].start..spans[1].end], "GET") {
+                redblood.resp.write_array_len(0u64, mut out)
+            } else {
+                redblood.resp.write_ok(mut out)
+            }
+            return
+        }
+    }
+    if lead == 84u8 && redblood.resp.eq4_upper(cmd, 84u8, 73u8, 77u8, 69u8) {
+        let wall_ns = std.time.wall_ns()
+        let secs = wall_ns / 1000000000i64
+        let usecs = (wall_ns % 1000000000i64) / 1000i64
+        redblood.resp.write_array_len(2u64, mut out)
+        let s1 = std.bytes.Bytes.new()
+        s1.push_i64(secs)
+        redblood.resp.write_bulk(s1.view_of(), mut out)
+        let s2 = std.bytes.Bytes.new()
+        s2.push_i64(usecs)
+        redblood.resp.write_bulk(s2.view_of(), mut out)
+        return
+    }
+    redblood.resp.write_error("ERR unknown command", mut out)
+}
+
+/// Execute a multi-key or database-wide command across the 64 shards (always ascending lock order).
+fn ShardedStore.exec_global(
+    s: ShardedStore,
+    buf: [u8],
+    spans: [redblood.resp.Span],
+    now: u64,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Clock } {
+    let argc = spans.len()
+    let cmd = buf[spans[0].start..spans[0].end]
+    let sh_view = s.shards.view_linear()
+
+    if redblood.resp.ascii_upper_eq(cmd, "MGET") {
+        if argc < 2u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'mget' command", mut out)
+            return false
+        }
+        redblood.resp.write_array_len(argc - 1u64, mut out)
+        for i in 1..argc {
+            let key = buf[spans[i].start..spans[i].end]
+            let sid = shard_for_key(key, s.seed)
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                st.total_commands = st.total_commands + 1u64
+                st.write_mget_key_pub(key, now, mut out)
+            }
+        }
+        return false
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "MSET") {
+        if argc < 3u64 || (argc - 1u64) % 2u64 != 0u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'mset' command", mut out)
+            return false
+        }
+        let sink = std.bytes.Bytes.with_capacity(16u64)
+        let i: u64 = 1u64
+        while i < argc {
+            let key = buf[spans[i].start..spans[i].end]
+            let val = buf[spans[i + 1u64].start..spans[i + 1u64].end]
+            let sid = shard_for_key(key, s.seed)
+            let tmp = std.bytes.Bytes.with_capacity(3u64 + key.len() + val.len())
+            tmp.push_str("SET")
+            let k_start = 3u64
+            tmp.push_bytes(key)
+            let v_start = tmp.len()
+            tmp.push_bytes(val)
+            let sp = Vec.with_capacity<redblood.resp.Span>(3u64)
+            sp.push(redblood.resp.Span { start: 0u64, end: 3u64 })
+            sp.push(redblood.resp.Span { start: k_start, end: v_start })
+            sp.push(redblood.resp.Span { start: v_start, end: tmp.len() })
+            sink.clear()
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let _ = st.execute_spans(tmp.view_of(), sp, now, mut sink)
+            }
+            if sink.view_of()[0] == 45u8 {
+                out.push_bytes(sink.view_of())
+                return i > 1u64
+            }
+            i = i + 2u64
+        }
+        redblood.resp.write_ok(mut out)
+        return true
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "DEL") || redblood.resp.ascii_upper_eq(cmd, "UNLINK") {
+        if argc < 2u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'del' command", mut out)
+            return false
+        }
+        let total_del: i64 = 0i64
+        for i in 1..argc {
+            let key = buf[spans[i].start..spans[i].end]
+            let sid = shard_for_key(key, s.seed)
+            let argv = Vec.new<Vec<u8>>()
+            argv.push(std.bytes.of_str("DEL"))
+            argv.push(key.to_vec())
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let r = st.execute_at(argv, now)
+                if r.reply is .Integer(n) { total_del = total_del + n }
+            }
+        }
+        redblood.resp.write_int(total_del, mut out)
+        return total_del > 0i64
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "EXISTS") {
+        if argc < 2u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'exists' command", mut out)
+            return false
+        }
+        let total: i64 = 0i64
+        for i in 1..argc {
+            let key = buf[spans[i].start..spans[i].end]
+            let sid = shard_for_key(key, s.seed)
+            let argv = Vec.new<Vec<u8>>()
+            argv.push(std.bytes.of_str("EXISTS"))
+            argv.push(key.to_vec())
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let r = st.execute_at(argv, now)
+                if r.reply is .Integer(n) { total = total + n }
+            }
+        }
+        redblood.resp.write_int(total, mut out)
+        return false
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "DBSIZE") {
+        if argc != 1u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'dbsize' command", mut out)
+            return false
+        }
+        let total: i64 = 0i64
+        for sid in 0..NUM_SHARDS {
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let _ = st.active_expire_cycle_at(now)
+                total = total + st.key_count().to_i64()
+            }
+        }
+        redblood.resp.write_int(total, mut out)
+        return false
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "FLUSHDB") || redblood.resp.ascii_upper_eq(cmd, "FLUSHALL") {
+        if argc > 2u64 || (argc == 2u64 && !redblood.resp.ascii_upper_eq(buf[spans[1].start..spans[1].end], "ASYNC") && !redblood.resp.ascii_upper_eq(buf[spans[1].start..spans[1].end], "SYNC")) {
+            redblood.resp.write_error("ERR syntax error", mut out)
+            return false
+        }
+        for sid in 0..NUM_SHARDS {
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                st.kv.clear()
+                st.entries.clear()
+                st.expiries.clear()
+                st.used_memory = 0u64
+            }
+        }
+        redblood.resp.write_ok(mut out)
+        return true
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "KEYS") {
+        if argc != 2u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'keys' command", mut out)
+            return false
+        }
+        let pat = buf[spans[1].start..spans[1].end]
+        let found = Vec.new<Vec<u8>>()
+        for sid in 0..NUM_SHARDS {
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let _ = st.active_expire_cycle_at(now)
+                let handles = Vec.with_capacity<u64>(st.kv.len)
+                st.kv.push_all_handles(mut handles)
+                for idx in handles {
+                    let kv = st.kv.slot_key_to_vec(idx)
+                    if redblood.glob.matches(pat, kv) {
+                        found.push(move kv)
+                    }
+                }
+                for k in st.entries.keys_view() {
+                    let kv = k.to_vec()
+                    if redblood.glob.matches(pat, kv) {
+                        found.push(move kv)
+                    }
+                }
+            }
+        }
+        redblood.resp.write_array_len(found.len(), mut out)
+        for k in found {
+            redblood.resp.write_bulk(k, mut out)
+        }
+        return false
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "RENAME") || redblood.resp.ascii_upper_eq(cmd, "RENAMENX") {
+        if argc != 3u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'rename' command", mut out)
+            return false
+        }
+        let is_nx = redblood.resp.ascii_upper_eq(cmd, "RENAMENX")
+        let k1 = buf[spans[1].start..spans[1].end]
+        let k2 = buf[spans[2].start..spans[2].end]
+        let s1 = shard_for_key(k1, s.seed)
+        let s2 = shard_for_key(k2, s.seed)
+        if s1 == s2 {
+            let argv = Vec.new<Vec<u8>>()
+            argv.push(cmd.to_vec())
+            argv.push(k1.to_vec())
+            argv.push(k2.to_vec())
+            let mutated = false
+            std.sync.Shared.with_mutex(sh_view[s1]) { mut st =>
+                let r = st.execute_at(argv, now)
+                redblood.resp.encode(r.reply, mut out)
+                mutated = r.mutated
+            }
+            return mutated
+        }
+        // Strict ascending shard lock order prevents deadlocks!
+        let lo = if s1 < s2 { s1 } else { s2 }
+        let hi = if s1 < s2 { s2 } else { s1 }
+        let mutated = false
+        std.sync.Shared.with_mutex(sh_view[lo]) { mut st_lo =>
+            std.sync.Shared.with_mutex(sh_view[hi]) { mut st_hi =>
+                let taken = if s1 == lo { st_lo.take_live_pub(k1, now) } else { st_hi.take_live_pub(k1, now) }
+                match move taken {
+                    .None => redblood.resp.write_error("ERR no such key", mut out),
+                    .Some((val, exp)) => {
+                        if is_nx {
+                            let kh2 = redblood.compact.hash_key_seeded(k2, s.seed)
+                            let dest_exists = if s2 == lo {
+                                let _ = st_lo.active_expire_cycle_at(now)
+                                st_lo.kv.find_slot(k2, kh2).is_some() || st_lo.find_entry_idx(k2).is_some()
+                            } else {
+                                let _ = st_hi.active_expire_cycle_at(now)
+                                st_hi.kv.find_slot(k2, kh2).is_some() || st_hi.find_entry_idx(k2).is_some()
+                            }
+                            if dest_exists {
+                                if s1 == lo { st_lo.put_entry_pub(k1.to_vec(), move val, exp, now) } else { st_hi.put_entry_pub(k1.to_vec(), move val, exp, now) }
+                                redblood.resp.write_int(0i64, mut out)
+                            } else {
+                                if s2 == lo { st_lo.put_entry_pub(k2.to_vec(), move val, exp, now) } else { st_hi.put_entry_pub(k2.to_vec(), move val, exp, now) }
+                                redblood.resp.write_int(1i64, mut out)
+                                mutated = true
+                            }
+                        } else {
+                            if s2 == lo { st_lo.put_entry_pub(k2.to_vec(), move val, exp, now) } else { st_hi.put_entry_pub(k2.to_vec(), move val, exp, now) }
+                            redblood.resp.write_ok(mut out)
+                            mutated = true
+                        }
+                    },
+                }
+            }
+        }
+        return mutated
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "SCAN") {
+        if argc < 2u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'scan' command", mut out)
+            return false
+        }
+        let cursor_i = try {
+            std.num.parse_i64_bytes(buf[spans[1].start..spans[1].end])?
+        } catch {
+            std.Malformed { .. } | std.Overflow => {
+                redblood.resp.write_error("ERR invalid cursor", mut out)
+                return false
+            }
+        }
+        if cursor_i < 0i64 {
+            redblood.resp.write_error("ERR invalid cursor", mut out)
+            return false
+        }
+        let pat = std.bytes.of_str("*")
+        let count: u64 = 10u64
+        let i: u64 = 2u64
+        while i < argc {
+            let opt = buf[spans[i].start..spans[i].end]
+            if redblood.resp.ascii_upper_eq(opt, "MATCH") && i + 1u64 < argc {
+                pat = buf[spans[i + 1u64].start..spans[i + 1u64].end].to_vec()
+                i = i + 2u64
+            } else if redblood.resp.ascii_upper_eq(opt, "COUNT") && i + 1u64 < argc {
+                let c = try {
+                    std.num.parse_i64_bytes(buf[spans[i + 1u64].start..spans[i + 1u64].end])?
+                } catch {
+                    std.Malformed { .. } | std.Overflow => {
+                        redblood.resp.write_error("ERR value is not an integer or out of range", mut out)
+                        return false
+                    }
+                }
+                if c <= 0i64 {
+                    redblood.resp.write_error("ERR syntax error", mut out)
+                    return false
+                }
+                count = c.to_u64()
+                i = i + 2u64
+            } else {
+                redblood.resp.write_error("ERR syntax error", mut out)
+                return false
+            }
+        }
+        // Global cursor across shards 0..63
+        let all_keys = Vec.new<Vec<u8>>()
+        for sid in 0..NUM_SHARDS {
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let _ = st.active_expire_cycle_at(now)
+                let handles = Vec.with_capacity<u64>(st.kv.len)
+                st.kv.push_all_handles(mut handles)
+                for idx in handles {
+                    all_keys.push(st.kv.slot_key_to_vec(idx))
+                }
+                for k in st.entries.keys_view() {
+                    all_keys.push(k.to_vec())
+                }
+            }
+        }
+        let cursor = cursor_i.to_u64()
+        let total = all_keys.len()
+        let matched = Vec.new<Vec<u8>>()
+        let idx = cursor
+        let scanned: u64 = 0u64
+        while idx < total && scanned < count {
+            if redblood.glob.matches(pat, all_keys[idx]) {
+                matched.push(all_keys[idx].clone())
+            }
+            idx = idx + 1u64
+            scanned = scanned + 1u64
+        }
+        let next_cur: i64 = if idx >= total { 0i64 } else { idx.to_i64() }
+        redblood.resp.write_array_len(2u64, mut out)
+        let cb = std.bytes.Bytes.new()
+        cb.push_i64(next_cur)
+        redblood.resp.write_bulk(cb.view_of(), mut out)
+        redblood.resp.write_array_len(matched.len(), mut out)
+        for mk in matched {
+            redblood.resp.write_bulk(mk, mut out)
+        }
+        return false
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "SUNION") || redblood.resp.ascii_upper_eq(cmd, "SINTER") || redblood.resp.ascii_upper_eq(cmd, "SDIFF") {
+        if argc < 2u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'setop' command", mut out)
+            return false
+        }
+        let mode: u8 = if redblood.resp.ascii_upper_eq(cmd, "SUNION") {
+            0u8
+        } else if redblood.resp.ascii_upper_eq(cmd, "SINTER") {
+            1u8
+        } else {
+            2u8
+        }
+        let acc = Set.new<Vec<u8>>()
+        let wrong = false
+        for i in 1..argc {
+            let k = buf[spans[i].start..spans[i].end]
+            let sid = shard_for_key(k, s.seed)
+            let cur_set = Set.new<Vec<u8>>()
+            let exists = false
+            let kh_s = redblood.compact.hash_key_seeded(k, s.seed)
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let _ = st.active_expire_cycle_at(now)
+                if st.kv.find_slot(k, kh_s).is_some() {
+                    wrong = true
+                } else if st.find_entry_idx(k) is .Some(ei) {
+                    exists = true
+                    match st.entries.values_view()[ei].value {
+                        .Set(bst) => {
+                            for item in bst.view().items_view() { let _ = cur_set.insert(item.clone()) }
+                        },
+                        _ => { wrong = true },
+                    }
+                }
+            }
+            if wrong {
+                redblood.resp.write_error("WRONGTYPE Operation against a key holding the wrong kind of value", mut out)
+                return false
+            }
+            if mode == 0u8 {
+                for item in cur_set.items_view() { let _ = acc.insert(item.clone()) }
+            } else if i == 1u64 {
+                for item in cur_set.items_view() { let _ = acc.insert(item.clone()) }
+            } else if !exists {
+                if mode == 1u8 { acc.clear() }
+            } else if mode == 1u8 {
+                acc.retain { item => cur_set.contains(item) }
+            } else {
+                acc.retain { item => !cur_set.contains(item) }
+            }
+        }
+        redblood.resp.write_array_len(acc.len(), mut out)
+        for item in acc.items_view() {
+            redblood.resp.write_bulk(item, mut out)
+        }
+        return false
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "CONFIG") {
+        if argc >= 3u64 && redblood.resp.ascii_upper_eq(buf[spans[1].start..spans[1].end], "GET") {
+            let pat = buf[spans[2].start..spans[2].end]
+            let total_max: u64 = 0u64
+            let pol_name = "noeviction"
+            for sid in 0..NUM_SHARDS {
+                std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                    total_max = total_max + st.max_memory
+                    if sid == 0u64 { pol_name = st.eviction_policy.name() }
+                }
+            }
+            let pairs = Vec.new<redblood.resp.Value>()
+            if redblood.glob.matches(pat, std.bytes.of_str("maxmemory")) {
+                pairs.push(redblood.resp.bulk_str("maxmemory"))
+                let m = ""
+                std.text.push_u64(mut m, total_max)
+                pairs.push(redblood.resp.bulk_str(m))
+            }
+            if redblood.glob.matches(pat, std.bytes.of_str("maxmemory-policy")) {
+                pairs.push(redblood.resp.bulk_str("maxmemory-policy"))
+                pairs.push(redblood.resp.bulk_str(pol_name))
+            }
+            if redblood.glob.matches(pat, std.bytes.of_str("databases")) {
+                pairs.push(redblood.resp.bulk_str("databases"))
+                pairs.push(redblood.resp.bulk_str("1"))
+            }
+            if redblood.glob.matches(pat, std.bytes.of_str("save")) {
+                pairs.push(redblood.resp.bulk_str("save"))
+                pairs.push(redblood.resp.bulk_str(""))
+            }
+            redblood.resp.encode(redblood.resp.Value.Array(move pairs), mut out)
+            return false
+        }
+        redblood.resp.write_ok(mut out)
+        return false
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "INFO") {
+        let total_keys: u64 = 0u64
+        let total_exp: u64 = 0u64
+        let total_cmds: u64 = 0u64
+        let total_mem: u64 = 0u64
+        let total_max: u64 = 0u64
+        let total_evict: u64 = 0u64
+        let total_hits: u64 = 0u64
+        let total_miss: u64 = 0u64
+        let pol_name = "noeviction"
+        for sid in 0..NUM_SHARDS {
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let _ = st.active_expire_cycle_at(now)
+                total_keys = total_keys + st.key_count()
+                total_exp = total_exp + st.expiries.len()
+                total_cmds = total_cmds + st.total_commands
+                total_mem = total_mem + st.used_memory
+                total_max = total_max + st.max_memory
+                total_evict = total_evict + st.evicted_keys
+                total_hits = total_hits + st.keyspace_hits
+                total_miss = total_miss + st.keyspace_misses
+                if sid == 0u64 { pol_name = st.eviction_policy.name() }
+            }
+        }
+        let info = "# Server\r\nredis_version:7.2.0-redblood\r\nredblood_version:0.1.0\r\n\r\n# Memory\r\nused_memory:"
+        std.text.push_u64(mut info, total_mem)
+        info.push("\r\nmaxmemory:")
+        std.text.push_u64(mut info, total_max)
+        info.push("\r\nmaxmemory_policy:")
+        info.push(pol_name)
+        info.push("\r\n\r\n# Stats\r\ntotal_commands_processed:")
+        std.text.push_u64(mut info, total_cmds)
+        info.push("\r\nevicted_keys:")
+        std.text.push_u64(mut info, total_evict)
+        info.push("\r\nkeyspace_hits:")
+        std.text.push_u64(mut info, total_hits)
+        info.push("\r\nkeyspace_misses:")
+        std.text.push_u64(mut info, total_miss)
+        info.push("\r\n\r\n# Keyspace\r\ndb0:keys=")
+        std.text.push_u64(mut info, total_keys)
+        info.push(",expires=")
+        std.text.push_u64(mut info, total_exp)
+        info.push("\r\n")
+        redblood.resp.write_bulk_str(info, mut out)
+        return false
+    }
+
+    // Fallback: route to shard 0 for unknown commands (returns proper ERR unknown command)
+    let argv = Vec.with_capacity<Vec<u8>>(argc)
+    for sp in spans {
+        argv.push(buf[sp.start..sp.end].to_vec())
+    }
+    let mutated = false
+    std.sync.Shared.with_mutex(sh_view[0u64]) { mut st =>
+        let r = st.execute_at(argv, now)
+        redblood.resp.encode(r.reply, mut out)
+        mutated = r.mutated
+    }
+    mutated
+}
+
+const OK_64X: str = "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"
+const OK_8X: str = "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"
+
+@inline
+@overflow(wrap)
+fn write_oks(count: u64, mut out: std.bytes.Bytes) {
+    out.reserve(count * 5u64)
+    let rem = count
+    while rem >= 64u64 {
+        out.push_str(OK_64X)
+        rem = rem - 64u64
+    }
+    while rem >= 8u64 {
+        out.push_str(OK_8X)
+        rem = rem - 8u64
+    }
+    while rem > 0u64 {
+        out.push_str("+OK\r\n")
+        rem = rem - 1u64
+    }
+}
+
+/// FUSED ZERO-ALLOC SOA PARSE + HISTOGRAM + EXECUTE PIPELINE (V6.4)!
+/// Parses contiguous uppercase `*2\r\n$3\r\nGET\r\n$` & `*3\r\n$3\r\nSET\r\n$` directly into
+/// high-water-mark SoA arrays while accumulating `sc.counts[0..63]` on the fly — eliminating
+/// the 192 KiB `ParsedFrame` array, `buf_grow_val` inside parse, and 3 redundant 4096-item scans!
+/// Returns total bytes consumed (0 if < 24 fast commands so normal path handles small/generic runs).
+@inline(never)
+@overflow(wrap)
+pub fn ShardedStore.try_exec_fast_soa_batch(
+    s: ShardedStore,
+    rx: [u8],
+    start_pos: u64,
+    now: u64,
+    mut out: std.bytes.Bytes,
+    mut sc: BatchScratch,
+) -> u64 {
+    let n = rx.len()
+    let seed = s.seed
+    let pos = start_pos
+    let max_cmds = (n - pos) / 18u64 + 16u64
+    sc.ensure_parse_len(max_cmds)
+
+    for b in 0..NUM_SHARDS {
+        sc.counts[b] = 0u64
+    }
+
+    let cnt: u64 = 0u64
+    let all_get = true
+    let all_set = true
+
+    while pos + 16u64 <= n && cnt < sc.p_ks.len() {
+        let w0 = std.bytes.load_u64_le(rx, pos)
+        if w0 == 0x0a0d33240a0d322au64 {
+            let w1 = std.bytes.load_u64_le(rx, pos + 8u64)
+            if (w1 & 0x0000ffffffffffffu64) != 0x0000240a0d544547u64 { break }
+            let lp = pos + 14u64
+            if lp + 3u64 > n { break }
+            let d0 = rx[lp]
+            if d0 < 48u8 || d0 > 57u8 { break }
+            let klen: u64 = 0u64
+            let ks: u64 = 0u64
+            let b1 = rx[lp + 1u64]
+            if b1 == 13u8 && rx[lp + 2u64] == 10u8 {
+                klen = (d0 - 48u8).to_u64()
+                ks = lp + 3u64
+            } else if lp + 4u64 <= n && b1 >= 48u8 && b1 <= 57u8 && rx[lp + 2u64] == 13u8 && rx[lp + 3u64] == 10u8 {
+                klen = (d0 - 48u8).to_u64() * 10u64 + (b1 - 48u8).to_u64()
+                ks = lp + 4u64
+            } else {
+                break
+            }
+            let ke = ks + klen
+            if ke + 2u64 > n || rx[ke] != 13u8 || rx[ke + 1u64] != 10u8 { break }
+            let kh = redblood.compact.hash_key_seeded(rx[ks..ke], seed)
+            let sid = shard_for_hash(kh)
+            sc.counts[sid] = sc.counts[sid] + 1u64
+            sc.p_ks[cnt] = ks.to_u32()
+            sc.p_ke[cnt] = ke.to_u32()
+            sc.p_h[cnt] = kh
+            sc.p_sid[cnt] = sid.to_u8()
+            sc.p_op[cnt] = redblood.resp.OP_GET
+            all_set = false
+            cnt = cnt + 1u64
+            pos = ke + 2u64
+        } else if w0 == 0x0a0d33240a0d332au64 {
+            let w1 = std.bytes.load_u64_le(rx, pos + 8u64)
+            if (w1 & 0x0000ffffffffffffu64) != 0x0000240a0d544553u64 { break }
+            let lp = pos + 14u64
+            if lp + 3u64 > n { break }
+            let d0 = rx[lp]
+            if d0 < 48u8 || d0 > 57u8 { break }
+            let klen: u64 = 0u64
+            let ks: u64 = 0u64
+            let b1 = rx[lp + 1u64]
+            if b1 == 13u8 && rx[lp + 2u64] == 10u8 {
+                klen = (d0 - 48u8).to_u64()
+                ks = lp + 3u64
+            } else if lp + 4u64 <= n && b1 >= 48u8 && b1 <= 57u8 && rx[lp + 2u64] == 13u8 && rx[lp + 3u64] == 10u8 {
+                klen = (d0 - 48u8).to_u64() * 10u64 + (b1 - 48u8).to_u64()
+                ks = lp + 4u64
+            } else {
+                break
+            }
+            let ke = ks + klen
+            if ke + 6u64 > n || rx[ke] != 13u8 || rx[ke + 1u64] != 10u8 || rx[ke + 2u64] != 36u8 { break }
+            let vp = ke + 3u64
+            let vd0 = rx[vp]
+            if vd0 < 48u8 || vd0 > 57u8 { break }
+            let vlen: u64 = 0u64
+            let vs: u64 = 0u64
+            let vb1 = rx[vp + 1u64]
+            if vb1 == 13u8 && rx[vp + 2u64] == 10u8 {
+                vlen = (vd0 - 48u8).to_u64()
+                vs = vp + 3u64
+            } else if vp + 4u64 <= n && vb1 >= 48u8 && vb1 <= 57u8 && rx[vp + 2u64] == 13u8 && rx[vp + 3u64] == 10u8 {
+                vlen = (vd0 - 48u8).to_u64() * 10u64 + (vb1 - 48u8).to_u64()
+                vs = vp + 4u64
+            } else {
+                break
+            }
+            let ve = vs + vlen
+            if ve + 2u64 > n || rx[ve] != 13u8 || rx[ve + 1u64] != 10u8 { break }
+            let kh = redblood.compact.hash_key_seeded(rx[ks..ke], seed)
+            let sid = shard_for_hash(kh)
+            sc.counts[sid] = sc.counts[sid] + 1u64
+            sc.p_ks[cnt] = ks.to_u32()
+            sc.p_ke[cnt] = ke.to_u32()
+            sc.p_vs[cnt] = vs.to_u32()
+            sc.p_ve[cnt] = ve.to_u32()
+            sc.p_h[cnt] = kh
+            sc.p_sid[cnt] = sid.to_u8()
+            sc.p_op[cnt] = redblood.resp.OP_SET3
+            all_get = false
+            cnt = cnt + 1u64
+            pos = ve + 2u64
+        } else {
+            break
+        }
+    }
+
+    if cnt < 24u64 {
+        return 0u64
+    }
+
+    let sh_view = s.shards.view_linear()
+    let acc: u64 = 0u64
+    for b in 0..NUM_SHARDS {
+        sc.offsets[b] = acc
+        acc = acc + sc.counts[b]
+    }
+
+    let base_sid = sc.shard_offset
+    if all_get {
+        let too_big = false
+        sc.ensure_get_len(cnt)
+        sc.reply_buf.clear()
+        sc.reply_buf.reserve(cnt * 32u64)
+        for k in 0..cnt {
+            let sid = sc.p_sid[k].to_u64()
+            let p = sc.offsets[sid]
+            sc.order[p] = k
+            sc.s_ks[p] = sc.p_ks[k].to_u64()
+            sc.s_ke[p] = sc.p_ke[k].to_u64()
+            sc.s_h[p] = sc.p_h[k]
+            sc.offsets[sid] = p + 1u64
+        }
+        for step in 0..NUM_SHARDS {
+            let sid = (base_sid + step) & 63u64
+            let scnt = sc.counts[sid]
+            if scnt > 0u64 {
+                let b_end = sc.offsets[sid]
+                let b_start = b_end - scnt
+                std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                    let has_exp = !st.expiries.is_empty()
+                    st.total_commands = st.total_commands + scnt
+                    let p = b_start
+                    if !has_exp && st.max_memory == 0u64 && st.entries.is_empty() {
+                        let ks_v = sc.s_ks.view_of()
+                        let ke_v = sc.s_ke.view_of()
+                        let h_v = sc.s_h.view_of()
+                        let ord_v = sc.order.view_of()
+                        while p < b_end {
+                            if too_big || sc.reply_buf.len() >= REPLY_LIMIT { too_big = true; break }
+                            let rem = b_end - p
+                            let chunk = if rem >= 32u64 { 32u64 } else { rem }
+                            let hits = st.kv.get_batch_pipelined_tcp(
+                                rx, ks_v[p..p + chunk], ke_v[p..p + chunk], h_v[p..p + chunk], ord_v[p..p + chunk], chunk,
+                                mut sc.reply_buf, mut sc.reply_off, mut sc.reply_len,
+                            )
+                            st.keyspace_hits = st.keyspace_hits + hits
+                            st.keyspace_misses = st.keyspace_misses + (chunk - hits)
+                            p = p + chunk
+                        }
+                    }
+                    while p < b_end {
+                        if too_big || sc.reply_buf.len() >= REPLY_LIMIT { too_big = true; break }
+                        let local_k = sc.order[p]
+                        let r_start = sc.reply_buf.len()
+                        st.exec_fast_get_hoisted(rx[sc.s_ks[p]..sc.s_ke[p]], sc.s_h[p], now, has_exp, mut sc.reply_buf)
+                        sc.reply_off[local_k] = r_start
+                        sc.reply_len[local_k] = sc.reply_buf.len() - r_start
+                        p = p + 1u64
+                    }
+                }
+                // Nothing has reached `out` yet and GETs can run again, so hand the run to the
+                // general path, which can stop at the limit.
+                if too_big { return 0u64 }
+            }
+        }
+        let rview = sc.reply_buf.view_of()
+        let ro_v = sc.reply_off.view_of()
+        let rl_v = sc.reply_len.view_of()
+        let _ = out.write_spare(rview.len()) { mut w =>
+            for k in 0..cnt {
+                let ro = ro_v[k]
+                w.push_bytes(rview[ro..ro + rl_v[k]])
+            }
+        }
+        return pos - start_pos
+    }
+
+    let now_sec = now / 1000u64
+    if all_set && !s.has_max_memory {
+        sc.ensure_full_len(cnt)
+        for k in 0..cnt {
+            let sid = sc.p_sid[k].to_u64()
+            let p = sc.offsets[sid]
+            sc.s_ks[p] = sc.p_ks[k].to_u64()
+            sc.s_ke[p] = sc.p_ke[k].to_u64()
+            sc.s_vs[p] = sc.p_vs[k].to_u64()
+            sc.s_ve[p] = sc.p_ve[k].to_u64()
+            sc.s_h[p] = sc.p_h[k]
+            sc.offsets[sid] = p + 1u64
+        }
+        let ok_count: u64 = 0u64
+        let oom_count: u64 = 0u64
+        for step in 0..NUM_SHARDS {
+            let sid = (base_sid + step) & 63u64
+            let scnt = sc.counts[sid]
+            if scnt > 0u64 {
+                let b_end = sc.offsets[sid]
+                let b_start = b_end - scnt
+                std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                    let has_exp = !st.expiries.is_empty()
+                    st.total_commands = st.total_commands + scnt
+                    let p = b_start
+                    if !has_exp && st.max_memory == 0u64 && st.entries.is_empty() {
+                        let ks_v = sc.s_ks.view_of()
+                        let ke_v = sc.s_ke.view_of()
+                        let vs_v = sc.s_vs.view_of()
+                        let ve_v = sc.s_ve.view_of()
+                        let h_v = sc.s_h.view_of()
+                        while p < b_end {
+                            let rem = b_end - p
+                            let chunk = if rem >= 32u64 { 32u64 } else { rem }
+                            let (old_s, new_s) = st.kv.set_batch_pipelined_tcp(
+                                rx, ks_v[p..p + chunk], ke_v[p..p + chunk], vs_v[p..p + chunk], ve_v[p..p + chunk], h_v[p..p + chunk], chunk, now_sec,
+                            )
+                            if st.used_memory >= old_s {
+                                st.used_memory = st.used_memory - old_s + new_s
+                            } else {
+                                st.used_memory = new_s
+                            }
+                            ok_count = ok_count + chunk
+                            p = p + chunk
+                        }
+                    }
+                    while p < b_end {
+                        let ok = st.exec_fast_set_quiet_sec(
+                            rx[sc.s_ks[p]..sc.s_ke[p]], sc.s_h[p], rx[sc.s_vs[p]..sc.s_ve[p]], now, now_sec, has_exp,
+                        )
+                        if ok { ok_count = ok_count + 1u64 } else { oom_count = oom_count + 1u64 }
+                        p = p + 1u64
+                    }
+                }
+            }
+        }
+        if oom_count == 0u64 {
+            write_oks(ok_count, mut out)
+        } else {
+            for _ in 0..ok_count { redblood.resp.write_ok(mut out) }
+            for _ in 0..oom_count { redblood.resp.write_error("OOM command not allowed when used memory > 'maxmemory'", mut out) }
+        }
+        return pos - start_pos
+    }
+
+    // Mixed GET + SET SoA execution (100% causal RAW/WAR/WAW exact!)
+    sc.ensure_full_len(cnt)
+    sc.reply_buf.clear()
+    sc.reply_buf.reserve(cnt * 24u64)
+    for k in 0..cnt {
+        let sid = sc.p_sid[k].to_u64()
+        let p = sc.offsets[sid]
+        sc.order[p] = k
+        sc.s_op[p] = sc.p_op[k]
+        sc.s_ks[p] = sc.p_ks[k].to_u64()
+        sc.s_ke[p] = sc.p_ke[k].to_u64()
+        sc.s_vs[p] = sc.p_vs[k].to_u64()
+        sc.s_ve[p] = sc.p_ve[k].to_u64()
+        sc.s_h[p] = sc.p_h[k]
+        sc.offsets[sid] = p + 1u64
+    }
+    for step in 0..NUM_SHARDS {
+        let sid = (base_sid + step) & 63u64
+        let scnt = sc.counts[sid]
+        if scnt > 0u64 {
+            let b_end = sc.offsets[sid]
+            let b_start = b_end - scnt
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let has_exp = !st.expiries.is_empty()
+                let can_pipe_mix = !has_exp && st.max_memory == 0u64 && st.entries.is_empty()
+                let op_v = sc.s_op.view_of()
+                let ks_v = sc.s_ks.view_of()
+                let ke_v = sc.s_ke.view_of()
+                let vs_v = sc.s_vs.view_of()
+                let ve_v = sc.s_ve.view_of()
+                let h_v = sc.s_h.view_of()
+                let ord_v = sc.order.view_of()
+                let p = b_start
+                if can_pipe_mix {
+                    while p < b_end {
+                        let rem = b_end - p
+                        let chunk = if rem >= 32u64 { 32u64 } else { rem }
+                        st.total_commands = st.total_commands + chunk
+                        let (hits, misses, old_s, new_s) = st.kv.exec_mixed_batch_pipelined_tcp(
+                            rx, op_v[p..p + chunk], ks_v[p..p + chunk], ke_v[p..p + chunk],
+                            vs_v[p..p + chunk], ve_v[p..p + chunk], h_v[p..p + chunk], ord_v[p..p + chunk],
+                            chunk, now_sec, mut sc.reply_buf, mut sc.reply_off, mut sc.reply_len,
+                        )
+                        st.keyspace_hits = st.keyspace_hits + hits
+                        st.keyspace_misses = st.keyspace_misses + misses
+                        if st.used_memory >= old_s {
+                            st.used_memory = st.used_memory - old_s + new_s
+                        } else {
+                            st.used_memory = new_s
+                        }
+                        p = p + chunk
+                    }
+                }
+                while p < b_end {
+                    let local_k = sc.order[p]
+                    let r_start = sc.reply_buf.len()
+                    st.total_commands = st.total_commands + 1u64
+                    if sc.s_op[p] == redblood.resp.OP_GET {
+                        st.exec_fast_get_hoisted(rx[sc.s_ks[p]..sc.s_ke[p]], sc.s_h[p], now, has_exp, mut sc.reply_buf)
+                    } else {
+                        let ok = st.exec_fast_set_quiet_sec(
+                            rx[sc.s_ks[p]..sc.s_ke[p]], sc.s_h[p], rx[sc.s_vs[p]..sc.s_ve[p]], now, now_sec, has_exp,
+                        )
+                        if ok { redblood.resp.write_ok(mut sc.reply_buf) } else { redblood.resp.write_error("OOM command not allowed when used memory > 'maxmemory'", mut sc.reply_buf) }
+                    }
+                    sc.reply_off[local_k] = r_start
+                    sc.reply_len[local_k] = sc.reply_buf.len() - r_start
+                    p = p + 1u64
+                }
+            }
+        }
+    }
+    let rview = sc.reply_buf.view_of()
+    let ro_v = sc.reply_off.view_of()
+    let rl_v = sc.reply_len.view_of()
+    let _ = out.write_spare(rview.len()) { mut w =>
+        for k in 0..cnt {
+            let ro = ro_v[k]
+            w.push_bytes(rview[ro..ro + rl_v[k]])
+        }
+    }
+    pos - start_pos
+}
+
+/// Zero-`sret` vectorized RESP2 batch scanner: scans contiguous uppercase `*2\r\n$3\r\nGET\r\n$`
+/// and `*3\r\n$3\r\nSET\r\n$` frames directly into `frames` with single-cycle 64-bit prefix loads!
+/// Stops cleanly at the first non-matching or incomplete frame so the general parser handles all else.
+@inline(never)
+@overflow(wrap)
+pub fn scan_fast_get_set_run(rx: [u8], start_pos: u64, seed: redblood.compact.HashSeed, mut frames: Vec<ParsedFrame>) -> u64 {
+    let n = rx.len()
+    let pos = start_pos
+    let est = (n - pos) / 30u64
+    if est > 0u64 {
+        frames.reserve(est)
+    }
+    while pos + 16u64 <= n {
+        let w0 = std.bytes.load_u64_le(rx, pos)
+        if w0 == 0x0a0d33240a0d322au64 {
+            // "*2\r\n$3\r\n" + "GET\r\n$"
+            let w1 = std.bytes.load_u64_le(rx, pos + 8u64)
+            if (w1 & 0x0000ffffffffffffu64) != 0x0000240a0d544547u64 { break }
+            let lp = pos + 14u64
+            if lp + 3u64 > n { break }
+            let d0 = rx[lp]
+            if d0 < 48u8 || d0 > 57u8 { break }
+            let klen: u64 = 0u64
+            let ks: u64 = 0u64
+            let b1 = rx[lp + 1u64]
+            if b1 == 13u8 && rx[lp + 2u64] == 10u8 {
+                klen = (d0 - 48u8).to_u64()
+                ks = lp + 3u64
+            } else if lp + 4u64 <= n && b1 >= 48u8 && b1 <= 57u8 && rx[lp + 2u64] == 13u8 && rx[lp + 3u64] == 10u8 {
+                klen = (d0 - 48u8).to_u64() * 10u64 + (b1 - 48u8).to_u64()
+                ks = lp + 4u64
+            } else {
+                break
+            }
+            let ke = ks + klen
+            if ke + 2u64 > n || rx[ke] != 13u8 || rx[ke + 1u64] != 10u8 { break }
+            let fe = ke + 2u64
+            let kh = redblood.compact.hash_key_seeded(rx[ks..ke], seed)
+            let sid = shard_for_hash(kh)
+            frames.push(ParsedFrame {
+                key_hash: kh,
+                frame_start: pos.to_u32(),
+                frame_end: fe.to_u32(),
+                k_start: ks.to_u32(),
+                k_end: ke.to_u32(),
+                v_start: 0u32,
+                v_end: 0u32,
+                span_start: 0u32,
+                span_len: 0u32,
+                op: redblood.resp.OP_GET,
+                shard_id: sid.to_u8(),
+                is_resp: true,
+            })
+            pos = fe
+        } else if w0 == 0x0a0d33240a0d332au64 {
+            // "*3\r\n$3\r\n" + "SET\r\n$"
+            let w1 = std.bytes.load_u64_le(rx, pos + 8u64)
+            if (w1 & 0x0000ffffffffffffu64) != 0x0000240a0d544553u64 { break }
+            let lp = pos + 14u64
+            if lp + 3u64 > n { break }
+            let d0 = rx[lp]
+            if d0 < 48u8 || d0 > 57u8 { break }
+            let klen: u64 = 0u64
+            let ks: u64 = 0u64
+            let b1 = rx[lp + 1u64]
+            if b1 == 13u8 && rx[lp + 2u64] == 10u8 {
+                klen = (d0 - 48u8).to_u64()
+                ks = lp + 3u64
+            } else if lp + 4u64 <= n && b1 >= 48u8 && b1 <= 57u8 && rx[lp + 2u64] == 13u8 && rx[lp + 3u64] == 10u8 {
+                klen = (d0 - 48u8).to_u64() * 10u64 + (b1 - 48u8).to_u64()
+                ks = lp + 4u64
+            } else {
+                break
+            }
+            let ke = ks + klen
+            if ke + 6u64 > n || rx[ke] != 13u8 || rx[ke + 1u64] != 10u8 || rx[ke + 2u64] != 36u8 { break }
+            let vp = ke + 3u64
+            let vd0 = rx[vp]
+            if vd0 < 48u8 || vd0 > 57u8 { break }
+            let vlen: u64 = 0u64
+            let vs: u64 = 0u64
+            let vb1 = rx[vp + 1u64]
+            if vb1 == 13u8 && rx[vp + 2u64] == 10u8 {
+                vlen = (vd0 - 48u8).to_u64()
+                vs = vp + 3u64
+            } else if vp + 4u64 <= n && vb1 >= 48u8 && vb1 <= 57u8 && rx[vp + 2u64] == 13u8 && rx[vp + 3u64] == 10u8 {
+                vlen = (vd0 - 48u8).to_u64() * 10u64 + (vb1 - 48u8).to_u64()
+                vs = vp + 4u64
+            } else {
+                break
+            }
+            let ve = vs + vlen
+            if ve + 2u64 > n || rx[ve] != 13u8 || rx[ve + 1u64] != 10u8 { break }
+            let fe = ve + 2u64
+            let kh = redblood.compact.hash_key_seeded(rx[ks..ke], seed)
+            let sid = shard_for_hash(kh)
+            frames.push(ParsedFrame {
+                key_hash: kh,
+                frame_start: pos.to_u32(),
+                frame_end: fe.to_u32(),
+                k_start: ks.to_u32(),
+                k_end: ke.to_u32(),
+                v_start: vs.to_u32(),
+                v_end: ve.to_u32(),
+                span_start: 0u32,
+                span_len: 0u32,
+                op: redblood.resp.OP_SET3,
+                shard_id: sid.to_u8(),
+                is_resp: true,
+            })
+            pos = fe
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+/// Fast shard-bucketed execution for a contiguous run of single-key `GET` frames `[start..end)`.
+/// Counting-sorts frame indices by `shard_id` (0..63), locks each non-empty shard ONCE,
+/// uses 4-way software-pipelined DRAM lookups when `!has_exp && max_memory == 0 && entries.is_empty()`,
+/// and re-emits replies in exact client order `start..end`.
+/// Returns `false`, leaving `out` alone, if the staged replies reach `REPLY_LIMIT`.
+@inline(never)
+@overflow(wrap)
+fn ShardedStore.exec_get_run_bucketed(
+    s: ShardedStore,
+    rx_buf: [u8],
+    frames: [ParsedFrame],
+    start: u64,
+    end: u64,
+    now: u64,
+    mut out: std.bytes.Bytes,
+    mut sc: BatchScratch,
+) -> bool {
+    let n = end - start
+    let sh_view = s.shards.view_linear()
+
+    for b in 0..NUM_SHARDS {
+        sc.counts[b] = 0u64
+    }
+    for k in 0..n {
+        let sid = frames[start + k].shard_id.to_u64()
+        sc.counts[sid] = sc.counts[sid] + 1u64
+    }
+
+    let acc: u64 = 0u64
+    for b in 0..NUM_SHARDS {
+        sc.offsets[b] = acc
+        acc = acc + sc.counts[b]
+    }
+
+    sc.ensure_get_len(n)
+    sc.reply_buf.clear()
+    sc.reply_buf.reserve(n * 32u64)
+
+    for k in 0..n {
+        let fk = frames[start + k]
+        let sid = fk.shard_id.to_u64()
+        let pos = sc.offsets[sid]
+        sc.order[pos] = k
+        sc.s_ks[pos] = fk.k_start.to_u64()
+        sc.s_ke[pos] = fk.k_end.to_u64()
+        sc.s_h[pos] = fk.key_hash
+        sc.offsets[sid] = pos + 1u64
+    }
+
+    let too_big = false
+    let base_sid = sc.shard_offset
+    for step in 0..NUM_SHARDS {
+        let sid = (base_sid + step) & 63u64
+        let cnt = sc.counts[sid]
+        if cnt > 0u64 {
+            let b_end = sc.offsets[sid]
+            let b_start = b_end - cnt
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let has_exp = !st.expiries.is_empty()
+                st.total_commands = st.total_commands + cnt
+                let p = b_start
+                if !has_exp && st.max_memory == 0u64 && st.entries.is_empty() {
+                    let ks_v = sc.s_ks.view_of()
+                    let ke_v = sc.s_ke.view_of()
+                    let h_v = sc.s_h.view_of()
+                    let ord_v = sc.order.view_of()
+                    while p < b_end {
+                        if sc.reply_buf.len() >= REPLY_LIMIT { too_big = true; break }
+                        let rem = b_end - p
+                        let chunk = if rem >= 32u64 { 32u64 } else { rem }
+                        let hits = st.kv.get_batch_pipelined_tcp(
+                            rx_buf, ks_v[p..p + chunk], ke_v[p..p + chunk], h_v[p..p + chunk], ord_v[p..p + chunk], chunk,
+                            mut sc.reply_buf, mut sc.reply_off, mut sc.reply_len,
+                        )
+                        st.keyspace_hits = st.keyspace_hits + hits
+                        st.keyspace_misses = st.keyspace_misses + (chunk - hits)
+                        p = p + chunk
+                    }
+                }
+                while p < b_end {
+                    if too_big || sc.reply_buf.len() >= REPLY_LIMIT { too_big = true; break }
+                    let local_k = sc.order[p]
+                    let r_start = sc.reply_buf.len()
+                    st.exec_fast_get_hoisted(rx_buf[sc.s_ks[p]..sc.s_ke[p]], sc.s_h[p], now, has_exp, mut sc.reply_buf)
+                    let r_len = sc.reply_buf.len() - r_start
+                    sc.reply_off[local_k] = r_start
+                    sc.reply_len[local_k] = r_len
+                    p = p + 1u64
+                }
+            }
+            if too_big { return false }
+        }
+    }
+
+    let rview = sc.reply_buf.view_of()
+    let ro_v = sc.reply_off.view_of()
+    let rl_v = sc.reply_len.view_of()
+    let _ = out.write_spare(rview.len()) { mut w =>
+        for k in 0..n {
+            let ro = ro_v[k]
+            w.push_bytes(rview[ro..ro + rl_v[k]])
+        }
+    }
+    true
+}
+
+/// Stable shard-bucketed execution for a contiguous run of single-key `SET k v` frames `[start..end)`.
+/// Counting sort is stable, so same-shard writes execute in exact client order while locking each shard ONCE!
+/// Every reply is `+OK\r\n`, so replies write straight into `out` with zero scatter copy!
+@inline(never)
+@overflow(wrap)
+fn ShardedStore.exec_set_run_bucketed(
+    s: ShardedStore,
+    rx_buf: [u8],
+    frames: [ParsedFrame],
+    start: u64,
+    end: u64,
+    now: u64,
+    mut out: std.bytes.Bytes,
+    record_aof: bool,
+    mut aof_out: std.bytes.Bytes,
+    mut sc: BatchScratch,
+) {
+    let n = end - start
+    let sh_view = s.shards.view_linear()
+    let now_sec = now / 1000u64
+
+    for b in 0..NUM_SHARDS {
+        sc.counts[b] = 0u64
+    }
+    for k in 0..n {
+        let sid = frames[start + k].shard_id.to_u64()
+        sc.counts[sid] = sc.counts[sid] + 1u64
+    }
+
+    let acc: u64 = 0u64
+    for b in 0..NUM_SHARDS {
+        sc.offsets[b] = acc
+        acc = acc + sc.counts[b]
+    }
+
+    sc.ensure_full_len(n)
+
+    for k in 0..n {
+        let fk = frames[start + k]
+        let sid = fk.shard_id.to_u64()
+        let pos = sc.offsets[sid]
+        sc.order[pos] = k
+        sc.s_ks[pos] = fk.k_start.to_u64()
+        sc.s_ke[pos] = fk.k_end.to_u64()
+        sc.s_vs[pos] = fk.v_start.to_u64()
+        sc.s_ve[pos] = fk.v_end.to_u64()
+        sc.s_h[pos] = fk.key_hash
+        sc.offsets[sid] = pos + 1u64
+    }
+
+    out.reserve(n * 5u64)
+    let ok_count: u64 = 0u64
+    let oom_count: u64 = 0u64
+    let base_sid = sc.shard_offset
+    for step in 0..NUM_SHARDS {
+        let sid = (base_sid + step) & 63u64
+        let cnt = sc.counts[sid]
+        if cnt > 0u64 {
+            let b_end = sc.offsets[sid]
+            let b_start = b_end - cnt
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let has_exp = !st.expiries.is_empty()
+                st.total_commands = st.total_commands + cnt
+                let p = b_start
+                if !has_exp && !record_aof && st.max_memory == 0u64 && st.entries.is_empty() {
+                    let ks_v = sc.s_ks.view_of()
+                    let ke_v = sc.s_ke.view_of()
+                    let vs_v = sc.s_vs.view_of()
+                    let ve_v = sc.s_ve.view_of()
+                    let h_v = sc.s_h.view_of()
+                    while p < b_end {
+                        let rem = b_end - p
+                        let chunk = if rem >= 32u64 { 32u64 } else { rem }
+                        let (old_s, new_s) = st.kv.set_batch_pipelined_tcp(
+                            rx_buf, ks_v[p..p + chunk], ke_v[p..p + chunk], vs_v[p..p + chunk], ve_v[p..p + chunk], h_v[p..p + chunk], chunk, now_sec,
+                        )
+                        if st.used_memory >= old_s {
+                            st.used_memory = st.used_memory - old_s + new_s
+                        } else {
+                            st.used_memory = new_s
+                        }
+                        ok_count = ok_count + chunk
+                        p = p + chunk
+                    }
+                }
+                while p < b_end {
+                    let local_k = sc.order[p]
+                    let fk = frames[start + local_k]
+                    let ok = st.exec_fast_set_quiet_sec(
+                        rx_buf[sc.s_ks[p]..sc.s_ke[p]],
+                        sc.s_h[p],
+                        rx_buf[sc.s_vs[p]..sc.s_ve[p]],
+                        now,
+                        now_sec,
+                        has_exp,
+                    )
+                    if ok {
+                        ok_count = ok_count + 1u64
+                        if record_aof {
+                            aof_out.push_bytes(rx_buf[fk.frame_start.to_u64()..fk.frame_end.to_u64()])
+                        }
+                    } else {
+                        oom_count = oom_count + 1u64
+                    }
+                    p = p + 1u64
+                }
+            }
+        }
+    }
+    if oom_count == 0u64 {
+        write_oks(ok_count, mut out)
+    } else {
+        for _ in 0..ok_count { redblood.resp.write_ok(mut out) }
+        for _ in 0..oom_count { redblood.resp.write_error("OOM command not allowed when used memory > 'maxmemory'", mut out) }
+    }
+}
+
+/// Dependency-aware stable shard-bucketed execution for a mixed run of single-key
+/// `GET`, `SET`, and `INCR` commands `[start..end)`.
+/// Counting sort is stable, so all commands touching the same key/shard execute in exact
+/// client causal order (RAW/WAR/WAW preserved!) inside ONE mutex lock per touched shard,
+/// while replies are scattered back in exact original client order `start..end`!
+@inline(never)
+@overflow(wrap)
+fn ShardedStore.exec_mixed_run_bucketed(
+    s: ShardedStore,
+    rx_buf: [u8],
+    frames: [ParsedFrame],
+    start: u64,
+    end: u64,
+    now: u64,
+    mut out: std.bytes.Bytes,
+    record_aof: bool,
+    mut aof_out: std.bytes.Bytes,
+    mut sc: BatchScratch,
+) {
+    let n = end - start
+    let sh_view = s.shards.view_linear()
+    let now_sec = now / 1000u64
+
+    for b in 0..NUM_SHARDS {
+        sc.counts[b] = 0u64
+    }
+    for k in 0..n {
+        let sid = frames[start + k].shard_id.to_u64()
+        sc.counts[sid] = sc.counts[sid] + 1u64
+    }
+
+    let acc: u64 = 0u64
+    for b in 0..NUM_SHARDS {
+        sc.offsets[b] = acc
+        acc = acc + sc.counts[b]
+    }
+
+    sc.ensure_full_len(n)
+    sc.reply_buf.clear()
+    sc.reply_buf.reserve(n * 24u64)
+
+    for k in 0..n {
+        let fk = frames[start + k]
+        let sid = fk.shard_id.to_u64()
+        let pos = sc.offsets[sid]
+        sc.order[pos] = k
+        sc.s_op[pos] = fk.op
+        sc.s_ks[pos] = fk.k_start.to_u64()
+        sc.s_ke[pos] = fk.k_end.to_u64()
+        sc.s_vs[pos] = fk.v_start.to_u64()
+        sc.s_ve[pos] = fk.v_end.to_u64()
+        sc.s_h[pos] = fk.key_hash
+        sc.offsets[sid] = pos + 1u64
+    }
+
+    let base_sid = sc.shard_offset
+    for step in 0..NUM_SHARDS {
+        let sid = (base_sid + step) & 63u64
+        let cnt = sc.counts[sid]
+        if cnt > 0u64 {
+            let b_end = sc.offsets[sid]
+            let b_start = b_end - cnt
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let has_exp = !st.expiries.is_empty()
+                let can_pipe_mix = !has_exp && !record_aof && st.max_memory == 0u64 && st.entries.is_empty()
+                let op_v = sc.s_op.view_of()
+                let ks_v = sc.s_ks.view_of()
+                let ke_v = sc.s_ke.view_of()
+                let vs_v = sc.s_vs.view_of()
+                let ve_v = sc.s_ve.view_of()
+                let h_v = sc.s_h.view_of()
+                let ord_v = sc.order.view_of()
+                let p = b_start
+                while p < b_end {
+                    // 1..32-way dependency-preserving MIXED (GET + SET) pipelined execution (ZERO copies inside lock!)
+                    if can_pipe_mix {
+                        let rem = b_end - p
+                        let max_c = if rem >= 32u64 { 32u64 } else { rem }
+                        let chunk: u64 = 0u64
+                        while chunk < max_c {
+                            let opj = op_v[p + chunk]
+                            if opj != redblood.resp.OP_GET && opj != redblood.resp.OP_SET3 { break }
+                            chunk = chunk + 1u64
+                        }
+                        if chunk >= 4u64 {
+                            st.total_commands = st.total_commands + chunk
+                            let (hits, misses, old_s, new_s) = st.kv.exec_mixed_batch_pipelined_tcp(
+                                rx_buf, op_v[p..p + chunk], ks_v[p..p + chunk], ke_v[p..p + chunk],
+                                vs_v[p..p + chunk], ve_v[p..p + chunk], h_v[p..p + chunk], ord_v[p..p + chunk],
+                                chunk, now_sec, mut sc.reply_buf, mut sc.reply_off, mut sc.reply_len,
+                            )
+                            st.keyspace_hits = st.keyspace_hits + hits
+                            st.keyspace_misses = st.keyspace_misses + misses
+                            if st.used_memory >= old_s {
+                                st.used_memory = st.used_memory - old_s + new_s
+                            } else {
+                                st.used_memory = new_s
+                            }
+                            p = p + chunk
+                            continue
+                        }
+                    }
+                    let local_k = sc.order[p]
+                    let fk = frames[start + local_k]
+                    let r_start = sc.reply_buf.len()
+                    if fk.op == redblood.resp.OP_GET {
+                        st.total_commands = st.total_commands + 1u64
+                        st.exec_fast_get_hoisted(
+                            rx_buf[fk.k_start.to_u64()..fk.k_end.to_u64()],
+                            fk.key_hash,
+                            now,
+                            has_exp,
+                            mut sc.reply_buf,
+                        )
+                    } else if fk.op == redblood.resp.OP_SET3 {
+                        st.total_commands = st.total_commands + 1u64
+                        let ok = st.exec_fast_set_quiet_sec(
+                            rx_buf[fk.k_start.to_u64()..fk.k_end.to_u64()],
+                            fk.key_hash,
+                            rx_buf[fk.v_start.to_u64()..fk.v_end.to_u64()],
+                            now,
+                            now_sec,
+                            has_exp,
+                        )
+                        if ok {
+                            redblood.resp.write_ok(mut sc.reply_buf)
+                            if record_aof {
+                                aof_out.push_bytes(rx_buf[fk.frame_start.to_u64()..fk.frame_end.to_u64()])
+                            }
+                        } else {
+                            redblood.resp.write_error("OOM command not allowed when used memory > 'maxmemory'", mut sc.reply_buf)
+                        }
+                    } else {
+                        let mutated = st.exec_fast_incr(
+                            rx_buf[fk.k_start.to_u64()..fk.k_end.to_u64()],
+                            fk.key_hash,
+                            now,
+                            mut sc.reply_buf,
+                        )
+                        if record_aof && mutated {
+                            aof_out.push_bytes(rx_buf[fk.frame_start.to_u64()..fk.frame_end.to_u64()])
+                        }
+                    }
+                    let r_len = sc.reply_buf.len() - r_start
+                    sc.reply_off[local_k] = r_start
+                    sc.reply_len[local_k] = r_len
+                    p = p + 1u64
+                }
+            }
+        }
+    }
+
+    let rview = sc.reply_buf.view_of()
+    let ro_v = sc.reply_off.view_of()
+    let rl_v = sc.reply_len.view_of()
+    let _ = out.write_spare(rview.len()) { mut w =>
+        for k in 0..n {
+            let ro = ro_v[k]
+            w.push_bytes(rview[ro..ro + rl_v[k]])
+        }
+    }
+}
+
+/// Execute an entire parsed pipelined batch with:
+/// 1) Lock-free execution for PING/ECHO/etc.
+/// 2) Pure homogeneous GET/SET bucketed fast paths
+/// 3) Dependency-aware mixed GET/SET/INCR shard-bucketed execution (preserves exact per-key causal order!)
+/// 4) Same-shard coalesced fallback for generic commands
+///
+/// Returns how many frames ran: fewer than `frames.len()` when `out` reached `REPLY_LIMIT`.
+pub fn ShardedStore.execute_batch(
+    s: ShardedStore,
+    rx_buf: [u8],
+    frames: [ParsedFrame],
+    all_spans: [redblood.resp.Span],
+    now: u64,
+    mut out: std.bytes.Bytes,
+    record_aof: bool,
+    mut aof_out: std.bytes.Bytes,
+    mut scratch: BatchScratch,
+) -> u64 needs { std.sys.Clock } {
+    let sh_view = s.shards.view_linear()
+    let total = frames.len()
+    let i: u64 = 0u64
+
+    let bucket_gets = true
+    while i < total {
+        if out.len() >= REPLY_LIMIT { return i }
+        let f = frames[i]
+        let sid = f.shard_id.to_u64()
+
+        if sid == SHARD_LOCKFREE {
+            if f.op == redblood.resp.OP_PING {
+                redblood.resp.write_pong(mut out)
+            } else {
+                let frame_buf = rx_buf[f.frame_start.to_u64()..f.frame_end.to_u64()]
+                let fspans = all_spans[f.span_start.to_u64()..f.span_start.to_u64() + f.span_len.to_u64()]
+                exec_lockfree(frame_buf, fspans, mut out)
+            }
+            i = i + 1u64
+        } else if sid < NUM_SHARDS {
+            let same_end = i + 1u64
+            while same_end < total && frames[same_end].shard_id.to_u64() == sid {
+                same_end = same_end + 1u64
+            }
+            let same_len = same_end - i
+
+            // Check for a pure homogeneous GET run (>= 24 frames across shards) for bucketed locking.
+            // For shallow pipelines (P <= 16), direct per-shard execution avoids the 64-bucket scan & double reply copy!
+            if bucket_gets && same_len < 4u64 && f.op == redblood.resp.OP_GET {
+                let get_end = i + 1u64
+                while get_end < total && frames[get_end].op == redblood.resp.OP_GET && frames[get_end].shard_id.to_u64() < NUM_SHARDS {
+                    get_end = get_end + 1u64
+                }
+                if get_end - i >= 24u64 {
+                    if s.exec_get_run_bucketed(rx_buf, frames, i, get_end, now, mut out, mut scratch) {
+                        i = get_end
+                        continue
+                    }
+                    // The replies are too big to stage: answer one at a time, so the limit can stop us.
+                    bucket_gets = false
+                }
+            }
+
+            // Check for a pure homogeneous SET run (>= 24 frames across shards, no maxmemory cap)
+            if !s.has_max_memory && same_len < 4u64 && f.op == redblood.resp.OP_SET3 {
+                let set_end = i + 1u64
+                while set_end < total && frames[set_end].op == redblood.resp.OP_SET3 && frames[set_end].shard_id.to_u64() < NUM_SHARDS {
+                    set_end = set_end + 1u64
+                }
+                if set_end - i >= 24u64 {
+                    s.exec_set_run_bucketed(rx_buf, frames, i, set_end, now, mut out, record_aof, mut aof_out, mut scratch)
+                    i = set_end
+                    continue
+                }
+            }
+
+            // Dependency-aware mixed run: coalesce mixed GET/SET/INCR across shards (>= 24 frames)
+            // Stable counting-sort preserves exact same-key/same-shard RAW/WAR/WAW order!
+            if bucket_gets && same_len < 4u64 && (f.op == redblood.resp.OP_GET || f.op == redblood.resp.OP_SET3 || f.op == redblood.resp.OP_INCR) {
+                let mix_end = i + 1u64
+                while mix_end < total {
+                    let fm = frames[mix_end]
+                    if fm.shard_id.to_u64() < NUM_SHARDS
+                        && (fm.op == redblood.resp.OP_GET || fm.op == redblood.resp.OP_SET3 || fm.op == redblood.resp.OP_INCR)
+                    {
+                        mix_end = mix_end + 1u64
+                    } else {
+                        break
+                    }
+                }
+                if mix_end - i >= 24u64 {
+                    s.exec_mixed_run_bucketed(rx_buf, frames, i, mix_end, now, mut out, record_aof, mut aof_out, mut scratch)
+                    i = mix_end
+                    continue
+                }
+            }
+
+            // General same-shard coalesced run: dispatches each frame's EXACT opcode!
+            let pending_oks: u64 = 0u64
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let has_exp = !st.expiries.is_empty()
+                st.total_commands = st.total_commands + same_len
+                let j = i
+                while j < same_end {
+                    if out.len() >= REPLY_LIMIT {
+                        st.total_commands = st.total_commands - (same_end - j)
+                        same_end = j
+                        break
+                    }
+                    let fj = frames[j]
+                    if fj.op == redblood.resp.OP_GET {
+                        if pending_oks > 0u64 { write_oks(pending_oks, mut out); pending_oks = 0u64 }
+                        st.exec_fast_get_hoisted(rx_buf[fj.k_start.to_u64()..fj.k_end.to_u64()], fj.key_hash, now, has_exp, mut out)
+                    } else if fj.op == redblood.resp.OP_SET3 {
+                        let ok = st.exec_fast_set_quiet(
+                            rx_buf[fj.k_start.to_u64()..fj.k_end.to_u64()],
+                            fj.key_hash,
+                            rx_buf[fj.v_start.to_u64()..fj.v_end.to_u64()],
+                            now,
+                            has_exp,
+                        )
+                        if ok {
+                            pending_oks = pending_oks + 1u64
+                            if record_aof {
+                                aof_out.push_bytes(rx_buf[fj.frame_start.to_u64()..fj.frame_end.to_u64()])
+                            }
+                        } else {
+                            if pending_oks > 0u64 { write_oks(pending_oks, mut out); pending_oks = 0u64 }
+                            redblood.resp.write_error("OOM command not allowed when used memory > 'maxmemory'", mut out)
+                        }
+                    } else if fj.op == redblood.resp.OP_INCR {
+                        if pending_oks > 0u64 { write_oks(pending_oks, mut out); pending_oks = 0u64 }
+                        st.total_commands = st.total_commands - 1u64
+                        let mutated = st.exec_fast_incr(rx_buf[fj.k_start.to_u64()..fj.k_end.to_u64()], fj.key_hash, now, mut out)
+                        if record_aof && mutated {
+                            aof_out.push_bytes(rx_buf[fj.frame_start.to_u64()..fj.frame_end.to_u64()])
+                        }
+                    } else {
+                        if pending_oks > 0u64 { write_oks(pending_oks, mut out); pending_oks = 0u64 }
+                        st.total_commands = st.total_commands - 1u64
+                        let frame_buf = rx_buf[fj.frame_start.to_u64()..fj.frame_end.to_u64()]
+                        let fspans = all_spans[fj.span_start.to_u64()..fj.span_start.to_u64() + fj.span_len.to_u64()]
+                        let mutated = st.execute_spans(frame_buf, fspans, now, mut out)
+                        has_exp = !st.expiries.is_empty()
+                        if record_aof && mutated {
+                            if fj.is_resp {
+                                aof_out.push_bytes(frame_buf)
+                            } else {
+                                redblood.resp.encode_spans_command(frame_buf, fspans, mut aof_out)
+                            }
+                        }
+                    }
+                    j = j + 1u64
+                }
+            }
+            if pending_oks > 0u64 {
+                write_oks(pending_oks, mut out)
+            }
+            i = same_end
+        } else {
+            let frame_buf = rx_buf[f.frame_start.to_u64()..f.frame_end.to_u64()]
+            let fspans = all_spans[f.span_start.to_u64()..f.span_start.to_u64() + f.span_len.to_u64()]
+            let mutated = s.exec_global(frame_buf, fspans, now, mut out)
+            if record_aof && mutated {
+                if f.is_resp {
+                    aof_out.push_bytes(frame_buf)
+                } else {
+                    redblood.resp.encode_spans_command(frame_buf, fspans, mut aof_out)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    total
+}
+
+fn ShardedStore.replay_one(s: ShardedStore, frame: [u8], spans: [redblood.resp.Span], now: u64, mut sink: std.bytes.Bytes) needs { std.sys.Clock } {
+    sink.clear()
+    let sid = classify_cmd(frame, spans, s.seed)
+    if sid < NUM_SHARDS {
+        std.sync.Shared.with_mutex(s.shards.view_linear()[sid]) { mut st =>
+            let _ = st.execute_spans(frame, spans, now, mut sink)
+        }
+    } else if sid == SHARD_GLOBAL {
+        let _ = s.exec_global(frame, spans, now, mut sink)
+    }
+}
+
+/// Replays an AOF file into all 64 shards. Each `#TS:` line sets the clock for the commands after it,
+/// so relative TTLs and lazy expiry give the result they gave when the commands first ran.
+/// Commands between `MULTI` and `EXEC` run only once `EXEC` is seen, so a crash can't leave half a
+/// transaction behind.
+pub fn ShardedStore.replay_aof(s: ShardedStore, path: str) -> redblood.aof.ReplayStats needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return redblood.aof.ReplayStats.empty()
+    }
+    let data = std.sys.Fs.read(path)?
+    let bytes = data.view_of()
+    let now = redblood.store.now_ms()
+    let spans = Vec.with_capacity<redblood.resp.Span>(16u64)
+    let sink = std.bytes.Bytes.with_capacity(256u64)
+    let stats = redblood.aof.ReplayStats.empty()
+    let pos: u64 = 0u64
+    let in_multi = false
+    let held = Vec.new<u64>()
+
+    while pos < bytes.len() {
+        let slice = bytes[pos..bytes.len()]
+        match redblood.aof.next_record(slice, mut spans) {
+            .Timestamp { consumed, ms } => {
+                now = ms
+                pos = pos + consumed
+            },
+            .Command { consumed } => {
+                let at = pos
+                pos = pos + consumed
+                if spans.len() > 0u64 {
+                    let name = slice[spans[0].start..spans[0].end]
+                    if redblood.resp.ascii_upper_eq(name, "MULTI") {
+                        in_multi = true
+                        held.clear()
+                    } else if redblood.resp.ascii_upper_eq(name, "EXEC") {
+                        in_multi = false
+                        for h in held {
+                            let frame = bytes[h..bytes.len()]
+                            let _ = redblood.aof.next_record(frame, mut spans)
+                            s.replay_one(frame, spans, now, mut sink)
+                            stats.commands = stats.commands + 1u64
+                        }
+                    } else if in_multi {
+                        held.push(at)
+                    } else {
+                        s.replay_one(slice, spans, now, mut sink)
+                        stats.commands = stats.commands + 1u64
+                    }
+                }
+            },
+            .Torn => break,
+            .Corrupt => {
+                stats.corrupt = true
+                break
+            },
+        }
+        if !in_multi { stats.valid_bytes = pos }
+    }
+    stats.truncated_tail_bytes = bytes.len() - stats.valid_bytes
+    stats
+}
+
+/// Execute a single owned `argv` command against the 64-shard store (used by MULTI/EXEC and differential tests).
+/// Writes the RESP reply to `out` and returns `true` if state was mutated.
+pub fn ShardedStore.exec_single_argv(
+    s: ShardedStore,
+    argv: [Vec<u8>],
+    now: u64,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Clock } {
+    if argv.len() == 0u64 {
+        redblood.resp.write_error("ERR empty command", mut out)
+        return false
+    }
+    let buf = std.bytes.Bytes.new()
+    let spans = Vec.with_capacity<redblood.resp.Span>(argv.len())
+    for arg in argv {
+        let start = buf.len()
+        buf.push_bytes(arg)
+        spans.push(redblood.resp.Span { start, end: buf.len() })
+    }
+    let raw = buf.view_of()
+    let sid = classify_cmd(raw, spans, s.seed)
+    if sid == SHARD_LOCKFREE {
+        exec_lockfree(raw, spans, mut out)
+        return false
+    }
+    if sid < NUM_SHARDS {
+        let mutated = false
+        let sh_view = s.shards.view_linear()
+        std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+            mutated = st.execute_spans(raw, spans, now, mut out)
+        }
+        return mutated
+    }
+    s.exec_global(raw, spans, now, mut out)
+}
+
+/// Atomically rewrite all 64 shards into a compacted AOF file.
+pub fn ShardedStore.dump_aof(s: ShardedStore, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    let sh_view = s.shards.view_linear()
+    for sid in 0..NUM_SHARDS {
+        std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+            st.dump_aof(mut out)
+        }
+    }
+}
+
+/// Atomically rewrite a compacted AOF file from all 64 shards using an atomic write.
+pub fn ShardedStore.rewrite_aof(s: ShardedStore, path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    s.dump_aof(mut buf)
+    let len = buf.len()
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+    len
+}
+
+/// Tier-1 EXPRESS execution for a single fast command (`P=1` hot path):
+/// Zero `ParsedFrame` vector, zero counting sort, zero scatter buffer — locks the single target shard
+/// and writes the RESP2 reply directly into `out`!
+@inline(always)
+@overflow(wrap)
+pub fn ShardedStore.exec_express_fast(
+    s: ShardedStore,
+    rx_buf: [u8],
+    op: u8,
+    k_start: u64,
+    k_end: u64,
+    v_start: u64,
+    v_end: u64,
+    now: u64,
+    mut out: std.bytes.Bytes,
+    record_aof: bool,
+    mut aof_out: std.bytes.Bytes,
+) {
+    if op == redblood.resp.OP_PING {
+        redblood.resp.write_pong(mut out)
+        return
+    }
+    let key = rx_buf[k_start..k_end]
+    let kh = redblood.compact.hash_key_seeded(key, s.seed)
+    let sid = shard_for_hash(kh)
+    let sh_view = s.shards.view_linear()
+    std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+        let has_exp = !st.expiries.is_empty()
+        if op == redblood.resp.OP_GET {
+            st.total_commands = st.total_commands + 1u64
+            st.exec_fast_get_hoisted(key, kh, now, has_exp, mut out)
+        } else if op == redblood.resp.OP_SET3 {
+            st.total_commands = st.total_commands + 1u64
+            let ok = st.exec_fast_set_quiet_sec(key, kh, rx_buf[v_start..v_end], now, now / 1000u64, has_exp)
+            if ok {
+                redblood.resp.write_ok(mut out)
+                if record_aof {
+                    aof_out.push_bytes(rx_buf)
+                }
+            } else {
+                redblood.resp.write_error("OOM command not allowed when used memory > 'maxmemory'", mut out)
+            }
+        } else {
+            let mutated = st.exec_fast_incr(key, kh, now, mut out)
+            if record_aof && mutated {
+                aof_out.push_bytes(rx_buf)
+            }
+        }
+    }
+}
+
+/// Dependency-aware cross-connection microbatch execution!
+/// Aggregates fast commands (`GET`/`SET`/`INCR`/`PING`) arriving simultaneously across multiple
+/// ready connections on a worker into ONE stable shard-coalesced, 4-way software-pipelined pass!
+/// Replies land in `sc.reply_buf` indexed by `(sc.reply_off[k], sc.reply_len[k])` for exact scatter.
+@inline(never)
+@overflow(wrap)
+pub fn ShardedStore.execute_xbatch(
+    s: ShardedStore,
+    x_buf: [u8],
+    x_frames: [XFrame],
+    now: u64,
+    record_aof: bool,
+    mut aof_out: std.bytes.Bytes,
+    mut sc: BatchScratch,
+) {
+    let n = x_frames.len()
+    if n == 0u64 {
+        return
+    }
+    let sh_view = s.shards.view_linear()
+    let now_sec = now / 1000u64
+
+    for b in 0..NUM_SHARDS {
+        sc.counts[b] = 0u64
+    }
+    for k in 0..n {
+        let sid = x_frames[k].shard_id.to_u64()
+        if sid < NUM_SHARDS {
+            sc.counts[sid] = sc.counts[sid] + 1u64
+        }
+    }
+
+    let acc: u64 = 0u64
+    for b in 0..NUM_SHARDS {
+        sc.offsets[b] = acc
+        acc = acc + sc.counts[b]
+    }
+
+    sc.order.clear()
+    sc.reply_off.clear()
+    sc.reply_len.clear()
+    sc.reply_buf.clear()
+    sc.reply_buf.reserve(n * 28u64)
+    for _ in 0..n {
+        sc.order.push(0u64)
+        sc.reply_off.push(0u64)
+        sc.reply_len.push(0u64)
+    }
+
+    for k in 0..n {
+        let f = x_frames[k]
+        let sid = f.shard_id.to_u64()
+        if sid < NUM_SHARDS {
+            let pos = sc.offsets[sid]
+            sc.order[pos] = k
+            sc.offsets[sid] = pos + 1u64
+        } else if f.op == redblood.resp.OP_PING {
+            let rs = sc.reply_buf.len()
+            redblood.resp.write_pong(mut sc.reply_buf)
+            sc.reply_off[k] = rs
+            sc.reply_len[k] = sc.reply_buf.len() - rs
+        }
+    }
+
+    let cursor: u64 = 0u64
+    for sid in 0..NUM_SHARDS {
+        let cnt = sc.counts[sid]
+        if cnt > 0u64 {
+            let b_start = cursor
+            let b_end = cursor + cnt
+            cursor = b_end
+            std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                let has_exp = !st.expiries.is_empty()
+                let can_pipe4 = !has_exp && st.max_memory == 0u64 && st.entries.is_empty()
+                let p = b_start
+                while p < b_end {
+                    if can_pipe4 && p + 4u64 <= b_end {
+                        let k0 = sc.order[p]
+                        let k1 = sc.order[p + 1u64]
+                        let k2 = sc.order[p + 2u64]
+                        let k3 = sc.order[p + 3u64]
+                        let f0 = x_frames[k0]
+                        let f1 = x_frames[k1]
+                        let f2 = x_frames[k2]
+                        let f3 = x_frames[k3]
+                        if f0.op == redblood.resp.OP_GET && f1.op == redblood.resp.OP_GET
+                            && f2.op == redblood.resp.OP_GET && f3.op == redblood.resp.OP_GET
+                        {
+                            st.total_commands = st.total_commands + 4u64
+                            let (hits, r0s, r0l, r1s, r1l, r2s, r2l, r3s, r3l) = st.kv.get4_pipelined_offsets(
+                                x_buf[f0.k_start.to_u64()..f0.k_end.to_u64()], f0.key_hash,
+                                x_buf[f1.k_start.to_u64()..f1.k_end.to_u64()], f1.key_hash,
+                                x_buf[f2.k_start.to_u64()..f2.k_end.to_u64()], f2.key_hash,
+                                x_buf[f3.k_start.to_u64()..f3.k_end.to_u64()], f3.key_hash,
+                                mut sc.reply_buf,
+                            )
+                            st.keyspace_hits = st.keyspace_hits + hits
+                            st.keyspace_misses = st.keyspace_misses + (4u64 - hits)
+                            sc.reply_off[k0] = r0s; sc.reply_len[k0] = r0l
+                            sc.reply_off[k1] = r1s; sc.reply_len[k1] = r1l
+                            sc.reply_off[k2] = r2s; sc.reply_len[k2] = r2l
+                            sc.reply_off[k3] = r3s; sc.reply_len[k3] = r3l
+                            p = p + 4u64
+                            continue
+                        }
+                    }
+                    let local_k = sc.order[p]
+                    let fk = x_frames[local_k]
+                    let r_start = sc.reply_buf.len()
+                    if fk.op == redblood.resp.OP_GET {
+                        st.total_commands = st.total_commands + 1u64
+                        st.exec_fast_get_hoisted(
+                            x_buf[fk.k_start.to_u64()..fk.k_end.to_u64()],
+                            fk.key_hash,
+                            now,
+                            has_exp,
+                            mut sc.reply_buf,
+                        )
+                    } else if fk.op == redblood.resp.OP_SET3 {
+                        st.total_commands = st.total_commands + 1u64
+                        let ok = st.exec_fast_set_quiet_sec(
+                            x_buf[fk.k_start.to_u64()..fk.k_end.to_u64()],
+                            fk.key_hash,
+                            x_buf[fk.v_start.to_u64()..fk.v_end.to_u64()],
+                            now,
+                            now_sec,
+                            has_exp,
+                        )
+                        if ok {
+                            redblood.resp.write_ok(mut sc.reply_buf)
+                            if record_aof {
+                                aof_out.push_bytes(x_buf[fk.frame_start.to_u64()..fk.frame_end.to_u64()])
+                            }
+                        } else {
+                            redblood.resp.write_error("OOM command not allowed when used memory > 'maxmemory'", mut sc.reply_buf)
+                        }
+                    } else {
+                        let mutated = st.exec_fast_incr(
+                            x_buf[fk.k_start.to_u64()..fk.k_end.to_u64()],
+                            fk.key_hash,
+                            now,
+                            mut sc.reply_buf,
+                        )
+                        if record_aof && mutated {
+                            aof_out.push_bytes(x_buf[fk.frame_start.to_u64()..fk.frame_end.to_u64()])
+                        }
+                    }
+                    sc.reply_off[local_k] = r_start
+                    sc.reply_len[local_k] = sc.reply_buf.len() - r_start
+                    p = p + 1u64
+                }
+            }
+        }
+    }
+}
+
+/// Sweep expired keys for shards assigned to `worker_id` (striped across `num_workers`).
+pub fn ShardedStore.expire_worker_shards(s: ShardedStore, worker_id: u64, num_workers: u64, now: u64) {
+    let sh_view = s.shards.view_linear()
+    let sid = worker_id
+    while sid < NUM_SHARDS {
+        std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+            let _ = st.active_expire_cycle_at(now)
+        }
+        sid = sid + num_workers
+    }
+}

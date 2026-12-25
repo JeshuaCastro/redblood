@@ -1,0 +1,946 @@
+namespace redblood.tests
+
+fn argv_of(parts: [str]) -> Vec<Vec<u8>> {
+    let out = Vec.with_capacity<Vec<u8>>(parts.len())
+    for p in parts {
+        out.push(std.bytes.of_str(p))
+    }
+    out
+}
+
+fn exec(mut s: redblood.store.Store, parts: [str]) -> redblood.resp.Value needs { std.sys.Clock } {
+    let cmd = argv_of(parts)
+    s.execute_at(cmd, redblood.store.now_ms()).reply
+}
+
+test "resp2 roundtrip and streaming fragments" {
+    let items = Vec.new<redblood.resp.Value>()
+    items.push(redblood.resp.bulk_str("SET"))
+    items.push(redblood.resp.bulk_str("bin\r\nkey"))
+    let bin_val = Vec.new<u8>()
+    bin_val.push(0u8)
+    bin_val.push(13u8)
+    bin_val.push(10u8)
+    bin_val.push(255u8)
+    let bin_expected = bin_val.clone()
+    items.push(redblood.resp.Value.Bulk(move bin_val))
+    let frame = redblood.resp.Value.Array(move items)
+
+    let wire = std.bytes.Bytes.new()
+    redblood.resp.encode(frame, mut wire)
+    let raw = wire.view_of()
+    let spans = Vec.new<redblood.resp.Span>()
+
+    // Every strict prefix must parse as Incomplete
+    for cut in 1..raw.len() {
+        match redblood.resp.parse_cmd_spans(raw[0..cut], mut spans) {
+            .Incomplete => (),
+            _ => assert false,
+        }
+    }
+
+    // Full frame parses cleanly with zero copies and exact binary payload
+    match redblood.resp.parse_cmd_spans(raw, mut spans) {
+        .CompleteResp { consumed } => {
+            assert consumed == raw.len()
+            assert spans.len() == 3u64
+            assert std.bytes.cmp(raw[spans[0].start..spans[0].end], std.bytes.of_str("SET")) is .Equal
+            assert std.bytes.cmp(raw[spans[1].start..spans[1].end], std.bytes.of_str("bin\r\nkey")) is .Equal
+            assert std.bytes.cmp(raw[spans[2].start..spans[2].end], bin_expected) is .Equal
+        },
+        _ => assert false,
+    }
+}
+
+test "resp2 pipelining and inline commands" {
+    let stream = std.bytes.of_str("PING\r\nSET \"hello world\" 'val 1'\r\n*2\r\n$3\r\nGET\r\n$11\r\nhello world\r\n")
+    let raw = stream.view_of()
+    let spans = Vec.new<redblood.resp.Span>()
+    let off: u64 = 0u64
+    let count: u64 = 0u64
+    while off < raw.len() {
+        let rem = raw[off..raw.len()]
+        match redblood.resp.parse_cmd_spans(rem, mut spans) {
+            .CompleteResp { consumed } | .CompleteInline { consumed } => {
+                if count == 0u64 {
+                    assert spans.len() == 1u64
+                    assert redblood.resp.ascii_upper_eq(rem[spans[0].start..spans[0].end], "PING")
+                } else if count == 1u64 {
+                    assert spans.len() == 3u64
+                    assert std.bytes.cmp(rem[spans[1].start..spans[1].end], std.bytes.of_str("hello world")) is .Equal
+                    assert std.bytes.cmp(rem[spans[2].start..spans[2].end], std.bytes.of_str("val 1")) is .Equal
+                } else if count == 2u64 {
+                    assert spans.len() == 2u64
+                    assert redblood.resp.ascii_upper_eq(rem[spans[0].start..spans[0].end], "GET")
+                }
+                off = off + consumed
+                count = count + 1u64
+            },
+            _ => assert false,
+        }
+    }
+    assert count == 3u64
+}
+
+test "glob pattern matching" {
+    assert redblood.glob.matches(std.bytes.of_str("*"), std.bytes.of_str("anything"))
+    assert redblood.glob.matches(std.bytes.of_str("user:*:profile"), std.bytes.of_str("user:42:profile"))
+    assert !redblood.glob.matches(std.bytes.of_str("user:*:profile"), std.bytes.of_str("user:42:settings"))
+    assert redblood.glob.matches(std.bytes.of_str("h?llo"), std.bytes.of_str("hello"))
+    assert redblood.glob.matches(std.bytes.of_str("h[ae]llo"), std.bytes.of_str("hallo"))
+    assert !redblood.glob.matches(std.bytes.of_str("h[ae]llo"), std.bytes.of_str("hillo"))
+    assert redblood.glob.matches(std.bytes.of_str("h[^e]llo"), std.bytes.of_str("hallo"))
+    assert !redblood.glob.matches(std.bytes.of_str("h[^e]llo"), std.bytes.of_str("hello"))
+    assert redblood.glob.matches(std.bytes.of_str("a[0-9]b"), std.bytes.of_str("a7b"))
+    assert redblood.glob.matches(std.bytes.of_str("a\\*b"), std.bytes.of_str("a*b"))
+    assert !redblood.glob.matches(std.bytes.of_str("a\\*b"), std.bytes.of_str("axxb"))
+}
+
+test "strings and counters" {
+    provide { std.sys.Clock.Test } {
+        let s = redblood.store.Store.new()
+        assert exec(mut s, ["PING"]) == redblood.resp.pong()
+        assert exec(mut s, ["SET", "k1", "hello"]) == redblood.resp.ok()
+        assert exec(mut s, ["GET", "k1"]) == redblood.resp.bulk_str("hello")
+        assert exec(mut s, ["APPEND", "k1", " world"]) == redblood.resp.Value.Integer(11i64)
+        assert exec(mut s, ["STRLEN", "k1"]) == redblood.resp.Value.Integer(11i64)
+        assert exec(mut s, ["GETRANGE", "k1", "0", "4"]) == redblood.resp.bulk_str("hello")
+        assert exec(mut s, ["GETRANGE", "k1", "-5", "-1"]) == redblood.resp.bulk_str("world")
+
+        // NX / XX / GET options
+        assert exec(mut s, ["SET", "k1", "nope", "NX"]) == redblood.resp.Value.NullBulk
+        assert exec(mut s, ["SET", "k1", "updated", "XX", "GET"]) == redblood.resp.bulk_str("hello world")
+        assert exec(mut s, ["GET", "k1"]) == redblood.resp.bulk_str("updated")
+
+        // Counters & overflow guard
+        assert exec(mut s, ["INCR", "ctr"]) == redblood.resp.Value.Integer(1i64)
+        assert exec(mut s, ["INCRBY", "ctr", "41"]) == redblood.resp.Value.Integer(42i64)
+        assert exec(mut s, ["DECRBY", "ctr", "2"]) == redblood.resp.Value.Integer(40i64)
+        assert exec(mut s, ["INCRBYFLOAT", "ctr", "2.5"]) == redblood.resp.bulk_str("42.5")
+
+        assert exec(mut s, ["SET", "maxed", "9223372036854775807"]) == redblood.resp.ok()
+        match exec(mut s, ["INCR", "maxed"]) {
+            .Error(_) => (),
+            _ => assert false,
+        }
+
+        // MSET / MGET / GETDEL
+        assert exec(mut s, ["MSET", "a", "1", "b", "2"]) == redblood.resp.ok()
+        assert exec(mut s, ["GETDEL", "a"]) == redblood.resp.bulk_str("1")
+        assert exec(mut s, ["GET", "a"]) == redblood.resp.Value.NullBulk
+    }
+}
+
+test "deterministic virtual clock TTL expiration" {
+    provide { std.sys.Clock.Test } {
+        let s = redblood.store.Store.new()
+        assert exec(mut s, ["SET", "ephemeral", "soon", "PX", "250"]) == redblood.resp.ok()
+        assert exec(mut s, ["SET", "longer", "later", "EX", "5"]) == redblood.resp.ok()
+        assert exec(mut s, ["SET", "forever", "always"]) == redblood.resp.ok()
+
+        assert exec(mut s, ["PTTL", "ephemeral"]) == redblood.resp.Value.Integer(250i64)
+        assert exec(mut s, ["TTL", "forever"]) == redblood.resp.Value.Integer(-1i64)
+        assert exec(mut s, ["TTL", "missing"]) == redblood.resp.Value.Integer(-2i64)
+
+        // Advance 200ms: still alive
+        std.sys.Clock.Test.advance(std.time.millis(200i64))
+        assert exec(mut s, ["GET", "ephemeral"]) == redblood.resp.bulk_str("soon")
+        assert exec(mut s, ["PTTL", "ephemeral"]) == redblood.resp.Value.Integer(50i64)
+
+        // KEEPTTL preserves remaining expiry on overwrite
+        assert exec(mut s, ["SET", "ephemeral", "still_soon", "KEEPTTL"]) == redblood.resp.ok()
+        assert exec(mut s, ["PTTL", "ephemeral"]) == redblood.resp.Value.Integer(50i64)
+
+        // Advance another 60ms: ephemeral expired, longer still alive
+        std.sys.Clock.Test.advance(std.time.millis(60i64))
+        assert exec(mut s, ["GET", "ephemeral"]) == redblood.resp.Value.NullBulk
+        assert exec(mut s, ["GET", "longer"]) == redblood.resp.bulk_str("later")
+
+        // PERSIST removes TTL
+        assert exec(mut s, ["PERSIST", "longer"]) == redblood.resp.Value.Integer(1i64)
+        std.sys.Clock.Test.advance(std.time.seconds(10i64))
+        assert exec(mut s, ["GET", "longer"]) == redblood.resp.bulk_str("later")
+        assert exec(mut s, ["TTL", "longer"]) == redblood.resp.Value.Integer(-1i64)
+    }
+}
+
+test "lists hashes sets and sorted sets" {
+    provide { std.sys.Clock.Test } {
+        let s = redblood.store.Store.new()
+
+        // Lists
+        assert exec(mut s, ["RPUSH", "q", "a", "b", "c"]) == redblood.resp.Value.Integer(3i64)
+        assert exec(mut s, ["LPUSH", "q", "z"]) == redblood.resp.Value.Integer(4i64)
+        assert exec(mut s, ["LLEN", "q"]) == redblood.resp.Value.Integer(4i64)
+        assert exec(mut s, ["LINDEX", "q", "-1"]) == redblood.resp.bulk_str("c")
+        assert exec(mut s, ["LPOP", "q"]) == redblood.resp.bulk_str("z")
+        assert exec(mut s, ["RPOP", "q"]) == redblood.resp.bulk_str("c")
+        assert exec(mut s, ["LSET", "q", "1", "B"]) == redblood.resp.ok()
+        assert exec(mut s, ["LRANGE", "q", "0", "-1"]) == {
+            let v = Vec.new<redblood.resp.Value>()
+            v.push(redblood.resp.bulk_str("a"))
+            v.push(redblood.resp.bulk_str("B"))
+            redblood.resp.Value.Array(move v)
+        }
+
+        // Hashes
+        assert exec(mut s, ["HSET", "user:1", "name", "alice", "score", "10"]) == redblood.resp.Value.Integer(2i64)
+        assert exec(mut s, ["HGET", "user:1", "name"]) == redblood.resp.bulk_str("alice")
+        assert exec(mut s, ["HINCRBY", "user:1", "score", "5"]) == redblood.resp.Value.Integer(15i64)
+        assert exec(mut s, ["HEXISTS", "user:1", "score"]) == redblood.resp.Value.Integer(1i64)
+        assert exec(mut s, ["HDEL", "user:1", "name"]) == redblood.resp.Value.Integer(1i64)
+        assert exec(mut s, ["HLEN", "user:1"]) == redblood.resp.Value.Integer(1i64)
+
+        // Sets & set algebra
+        assert exec(mut s, ["SADD", "s1", "a", "b", "c"]) == redblood.resp.Value.Integer(3i64)
+        assert exec(mut s, ["SADD", "s2", "b", "c", "d"]) == redblood.resp.Value.Integer(3i64)
+        assert exec(mut s, ["SISMEMBER", "s1", "b"]) == redblood.resp.Value.Integer(1i64)
+        assert exec(mut s, ["SCARD", "s1"]) == redblood.resp.Value.Integer(3i64)
+        match exec(mut s, ["SDIFF", "s1", "s2"]) {
+            .Array(items) => {
+                assert items.len() == 1u64
+                assert items[0] == redblood.resp.bulk_str("a")
+            },
+            _ => assert false,
+        }
+        match exec(mut s, ["SINTER", "s1", "s2"]) {
+            .Array(items) => assert items.len() == 2u64,
+            _ => assert false,
+        }
+
+        // Sorted Sets (ZSets)
+        assert exec(mut s, ["ZADD", "lb", "100", "alice", "250", "bob", "100", "aaron"]) == redblood.resp.Value.Integer(3i64)
+        assert exec(mut s, ["ZCARD", "lb"]) == redblood.resp.Value.Integer(3i64)
+        // Lexicographical tie-break: aaron (100) < alice (100) < bob (250)
+        assert exec(mut s, ["ZRANK", "lb", "aaron"]) == redblood.resp.Value.Integer(0i64)
+        assert exec(mut s, ["ZRANK", "lb", "alice"]) == redblood.resp.Value.Integer(1i64)
+        assert exec(mut s, ["ZREVRANK", "lb", "bob"]) == redblood.resp.Value.Integer(0i64)
+        assert exec(mut s, ["ZCOUNT", "lb", "(100", "+inf"]) == redblood.resp.Value.Integer(1i64)
+        assert exec(mut s, ["ZINCRBY", "lb", "200", "alice"]) == redblood.resp.bulk_str("300")
+        assert exec(mut s, ["ZREVRANK", "lb", "alice"]) == redblood.resp.Value.Integer(0i64)
+
+        // WRONGTYPE protection
+        match exec(mut s, ["GET", "lb"]) {
+            .Error(msg) => assert msg.starts_with("WRONGTYPE"),
+            _ => assert false,
+        }
+    }
+}
+
+test "aof persistence crash recovery and atomic compaction in MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let aof_path = "/data/appendonly.aof"
+        std.sys.Fs.make_dir_all("/data")?
+
+        let s1 = redblood.store.Store.new()
+        {
+            let w = redblood.aof.AofWriter.open(aof_path, redblood.aof.FsyncPolicy.Always)?
+            defer w.close()
+
+            // Execute and log a mixed workload across all 5 types + TTL
+            let cmds = Vec.new<Vec<Vec<u8>>>()
+            cmds.push(argv_of(["SET", "greeting", "hello-blood"]))
+            cmds.push(argv_of(["SET", "temp", "vanishes", "PX", "500"]))
+            cmds.push(argv_of(["RPUSH", "nums", "1", "2", "3"]))
+            cmds.push(argv_of(["HSET", "cfg", "mode", "fast"]))
+            cmds.push(argv_of(["SADD", "tags", "redis", "blood"]))
+            cmds.push(argv_of(["ZADD", "scores", "99.5", "alice"]))
+
+            for c in move cmds {
+                let res = s1.execute_at(c, redblood.store.now_ms())
+                if res.mutated {
+                    w.append(c)?
+                }
+            }
+        }
+
+        // Simulate crash mid-write: append half a RESP command to tail
+        {
+            let crash_fd = std.sys.Fs.open(aof_path, std.sys.OpenHow.Append)?
+            defer std.sys.Fs.close_quiet(move crash_fd)
+            std.sys.Fs.write_all(crash_fd, "*3\r\n$3\r\nSET\r\n$6\r\nbroken")?
+        }
+
+        // Replay into a brand new Store: recovers all 6 valid commands and ignores truncated tail
+        let s2 = redblood.store.Store.new()
+        let stats = redblood.aof.replay(aof_path, mut s2)?
+        assert stats.commands == 6u64
+        assert stats.truncated_tail_bytes > 0u64
+        assert exec(mut s2, ["GET", "greeting"]) == redblood.resp.bulk_str("hello-blood")
+        assert exec(mut s2, ["LRANGE", "nums", "0", "-1"]) == {
+            let v = Vec.new<redblood.resp.Value>()
+            v.push(redblood.resp.bulk_str("1"))
+            v.push(redblood.resp.bulk_str("2"))
+            v.push(redblood.resp.bulk_str("3"))
+            redblood.resp.Value.Array(move v)
+        }
+        assert exec(mut s2, ["HGET", "cfg", "mode"]) == redblood.resp.bulk_str("fast")
+        assert exec(mut s2, ["SISMEMBER", "tags", "blood"]) == redblood.resp.Value.Integer(1i64)
+        assert exec(mut s2, ["ZSCORE", "scores", "alice"]) == redblood.resp.bulk_str("99.5")
+
+        // Advance clock past `temp` TTL, compact AOF, and verify compacted replay
+        std.sys.Clock.Test.advance(std.time.millis(600i64))
+        let bytes_written = redblood.aof.rewrite(aof_path, s2)?
+        assert bytes_written > 0u64
+
+        let s3 = redblood.store.Store.new()
+        let stats3 = redblood.aof.replay(aof_path, mut s3)?
+        assert stats3.truncated_tail_bytes == 0u64
+        assert exec(mut s3, ["GET", "greeting"]) == redblood.resp.bulk_str("hello-blood")
+        assert exec(mut s3, ["GET", "temp"]) == redblood.resp.Value.NullBulk
+        assert exec(mut s3, ["ZSCORE", "scores", "alice"]) == redblood.resp.bulk_str("99.5")
+    }
+}
+
+test "huge TTL overflow safety and expiry side index" {
+    provide { std.sys.Clock.Test } {
+        let s = redblood.store.Store.new()
+        // Huge TTL must return a clean RESP error, never trap on integer_overflow
+        match exec(mut s, ["SET", "boom", "val", "EX", "9223372036854775807"]) {
+            .Error(_) => (),
+            _ => assert false,
+        }
+        assert s.expiries.is_empty()
+
+        // Expiry index stays accurate across SET, overwrite, PERSIST, DEL
+        assert exec(mut s, ["SET", "a", "1", "EX", "10"]) == redblood.resp.ok()
+        assert s.expiries.len() == 1u64
+        // Overwriting without KEEPTTL removes from expiries
+        assert exec(mut s, ["SET", "a", "2"]) == redblood.resp.ok()
+        assert s.expiries.len() == 0u64
+        assert exec(mut s, ["TTL", "a"]) == redblood.resp.Value.Integer(-1i64)
+
+        assert exec(mut s, ["EXPIRE", "a", "5"]) == redblood.resp.Value.Integer(1i64)
+        assert s.expiries.len() == 1u64
+        assert exec(mut s, ["DEL", "a"]) == redblood.resp.Value.Integer(1i64)
+        assert s.expiries.len() == 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn hot_path_zero_alloc_step(
+    mut s: redblood.store.Store,
+    set_wire: [u8],
+    get_wire: [u8],
+    incr_wire: [u8],
+    mut spans: Vec<redblood.resp.Span>,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Clock } {
+    out.clear()
+    match redblood.resp.parse_cmd_spans(set_wire, mut spans) {
+        .CompleteResp { .. } => {
+            let _ = s.execute_spans(set_wire, spans, 0u64, mut out)
+        },
+        _ => assert false,
+    }
+    match redblood.resp.parse_cmd_spans(get_wire, mut spans) {
+        .CompleteResp { .. } => {
+            let _ = s.execute_spans(get_wire, spans, 0u64, mut out)
+        },
+        _ => assert false,
+    }
+    match redblood.resp.parse_cmd_spans(incr_wire, mut spans) {
+        .CompleteResp { .. } => {
+            let _ = s.execute_spans(incr_wire, spans, 0u64, mut out)
+        },
+        _ => assert false,
+    }
+}
+
+test "zero heap allocations on steady-state SET GET INCR hot path" {
+    provide { std.sys.Clock.Fixed } {
+        let s = redblood.store.Store.new()
+        let set_wire = std.bytes.of_str("*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nhello\r\n")
+        let get_wire = std.bytes.of_str("*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n")
+        let incr_wire = std.bytes.of_str("*2\r\n$4\r\nINCR\r\n$3\r\nctr\r\n")
+        let spans = Vec.with_capacity<redblood.resp.Span>(8u64)
+        let out = std.bytes.Bytes.with_capacity(256u64)
+
+        // Warm up keys once so steady-state slots exist
+        let _ = redblood.resp.parse_cmd_spans(set_wire, mut spans)
+        let _ = s.execute_spans(set_wire, spans, 0u64, mut out)
+        let _ = redblood.resp.parse_cmd_spans(incr_wire, mut spans)
+        let _ = s.execute_spans(incr_wire, spans, 0u64, mut out)
+
+        // Now run 100 iterations under @budget(max_heap_allocs: 0) — ZERO heap allocs allowed!
+        for _ in 0..100u64 {
+            hot_path_zero_alloc_step(mut s, set_wire, get_wire, incr_wire, mut spans, mut out)
+        }
+        assert out.to_str()? == "+OK\r\n$5\r\nhello\r\n:101\r\n"
+    }
+}
+
+
+fn exec_store_wire(mut s: redblood.store.Store, parts: [str], now: u64) -> Vec<u8> needs { std.sys.Clock } {
+    let argv = argv_of(parts)
+    let buf = std.bytes.Bytes.new()
+    let spans = Vec.with_capacity<redblood.resp.Span>(argv.len())
+    for a in argv {
+        let st = buf.len()
+        buf.push_bytes(a)
+        spans.push(redblood.resp.Span { start: st, end: buf.len() })
+    }
+    let out = std.bytes.Bytes.new()
+    let _ = s.execute_spans(buf.view_of(), spans, now, mut out)
+    out.view_of().to_vec()
+}
+
+fn exec_sharded_wire(s: redblood.shard.ShardedStore, parts: [str], now: u64) -> Vec<u8> needs { std.sys.Clock } {
+    let argv = argv_of(parts)
+    let out = std.bytes.Bytes.new()
+    let _ = s.exec_single_argv(argv, now, mut out)
+    out.view_of().to_vec()
+}
+
+test "differential consistency: single Store vs 64-shard ShardedStore" {
+    provide { std.sys.Clock.Test } {
+        let single = redblood.store.Store.new()
+        let sharded = redblood.shard.ShardedStore.new()
+        defer sharded.release()
+
+        let cmds = Vec.new<Vec<str>>()
+        cmds.push(["PING"])
+        cmds.push(["ECHO", "redblood-diff"])
+        cmds.push(["SET", "alpha", "one"])
+        cmds.push(["SET", "beta", "two"])
+        cmds.push(["SET", "gamma", "three"])
+        cmds.push(["GET", "alpha"])
+        cmds.push(["GET", "missing"])
+        cmds.push(["MSET", "k1", "v1", "k2", "v2", "k3", "v3"])
+        cmds.push(["MGET", "k1", "k2", "missing", "k3"])
+        cmds.push(["INCR", "ctr"])
+        cmds.push(["INCRBY", "ctr", "9"])
+        cmds.push(["DECR", "ctr"])
+        cmds.push(["EXISTS", "k1", "k2", "nope"])
+        cmds.push(["RENAME", "alpha", "omega"])
+        cmds.push(["GET", "alpha"])
+        cmds.push(["GET", "omega"])
+        cmds.push(["RENAMENX", "beta", "omega"])
+        cmds.push(["RENAMENX", "beta", "beta2"])
+        cmds.push(["GET", "beta2"])
+        cmds.push(["RPUSH", "list:1", "x", "y", "z"])
+        cmds.push(["LPOP", "list:1"])
+        cmds.push(["LRANGE", "list:1", "0", "-1"])
+        cmds.push(["HSET", "hash:1", "f1", "10", "f2", "20"])
+        cmds.push(["HINCRBY", "hash:1", "f1", "5"])
+        cmds.push(["HGET", "hash:1", "f1"])
+        cmds.push(["SADD", "set:a", "1", "2", "3"])
+        cmds.push(["SADD", "set:b", "2", "3", "4"])
+        cmds.push(["SCARD", "set:a"])
+        cmds.push(["SISMEMBER", "set:a", "2"])
+        cmds.push(["ZADD", "z:1", "10", "a", "20", "b", "15", "c"])
+        cmds.push(["ZRANK", "z:1", "c"])
+        cmds.push(["ZSCORE", "z:1", "b"])
+        cmds.push(["DEL", "k1", "k2", "nope"])
+        cmds.push(["DBSIZE"])
+        cmds.push(["EXPIRE", "omega", "2"])
+        cmds.push(["TTL", "omega"])
+        cmds.push(["PERSIST", "omega"])
+        cmds.push(["TTL", "omega"])
+        cmds.push(["FLUSHDB"])
+        cmds.push(["DBSIZE"])
+
+        let now = redblood.store.now_ms()
+        for c in cmds {
+            let r1 = exec_store_wire(mut single, c, now)
+            let r2 = exec_sharded_wire(sharded, c, now)
+            assert std.bytes.cmp(r1, r2) is .Equal
+        }
+
+        // Cross-shard set algebra & SCAN parity (unordered reply lengths must match)
+        let _ = exec_store_wire(mut single, ["SADD", "sa", "x", "y"], now)
+        let _ = exec_sharded_wire(sharded, ["SADD", "sa", "x", "y"], now)
+        let _ = exec_store_wire(mut single, ["SADD", "sb", "y", "z"], now)
+        let _ = exec_sharded_wire(sharded, ["SADD", "sb", "y", "z"], now)
+        let u1 = exec_store_wire(mut single, ["SUNION", "sa", "sb"], now)
+        let u2 = exec_sharded_wire(sharded, ["SUNION", "sa", "sb"], now)
+        assert u1.len() == u2.len()
+        let i1 = exec_store_wire(mut single, ["SINTER", "sa", "sb"], now)
+        let i2 = exec_sharded_wire(sharded, ["SINTER", "sa", "sb"], now)
+        assert std.bytes.cmp(i1, i2) is .Equal
+        let d1 = exec_store_wire(mut single, ["SDIFF", "sa", "sb"], now)
+        let d2 = exec_sharded_wire(sharded, ["SDIFF", "sa", "sb"], now)
+        assert std.bytes.cmp(d1, d2) is .Equal
+    }
+}
+
+test "maxmemory OOM noeviction and sampled LRU eviction" {
+    provide { std.sys.Clock.Test } {
+        // 1. NoEviction returns OOM once memory cap is exceeded
+        let s_oom = redblood.store.Store.with_limits(240u64, redblood.store.EvictionPolicy.NoEviction)
+        assert exec(mut s_oom, ["SET", "k1", "12345678901234567890"]) == redblood.resp.ok()
+        assert exec(mut s_oom, ["SET", "k2", "12345678901234567890"]) == redblood.resp.ok()
+        let big = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        match exec(mut s_oom, ["SET", "k3", big]) {
+            .Error(msg) => assert msg.starts_with("OOM"),
+            _ => assert false,
+        }
+        assert exec(mut s_oom, ["GET", "k1"]) == redblood.resp.bulk_str("12345678901234567890")
+
+        // 2. AllKeysLru evicts least-recently-used key (1-second LRU resolution, 8.5-year wrap!)
+        let s_lru = redblood.store.Store.with_limits(130u64, redblood.store.EvictionPolicy.AllKeysLru)
+        assert exec(mut s_lru, ["SET", "k1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]) == redblood.resp.ok()
+        std.sys.Clock.Test.advance(std.time.seconds(2i64))
+        assert exec(mut s_lru, ["SET", "k2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]) == redblood.resp.ok()
+        std.sys.Clock.Test.advance(std.time.seconds(2i64))
+        // Touch k1 so k2 is now the oldest
+        assert exec(mut s_lru, ["GET", "k1"]) == redblood.resp.bulk_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        std.sys.Clock.Test.advance(std.time.seconds(2i64))
+        assert exec(mut s_lru, ["SET", "k3", "cccccccccccccccccccccccccccccc"]) == redblood.resp.ok()
+        assert s_lru.evicted_keys >= 1u64
+        assert exec(mut s_lru, ["GET", "k2"]) == redblood.resp.Value.NullBulk
+        assert exec(mut s_lru, ["GET", "k1"]) == redblood.resp.bulk_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        assert exec(mut s_lru, ["GET", "k3"]) == redblood.resp.bulk_str("cccccccccccccccccccccccccccccc")
+
+        // 3. VolatileLru evicts only keys with TTL and preserves permanent keys
+        let s_vol = redblood.store.Store.with_limits(130u64, redblood.store.EvictionPolicy.VolatileLru)
+        assert exec(mut s_vol, ["SET", "perm", "pppppppppppppppppppppppppppppp"]) == redblood.resp.ok()
+        std.sys.Clock.Test.advance(std.time.seconds(2i64))
+        assert exec(mut s_vol, ["SET", "temp", "tttttttttttttttttttttttttttttt", "EX", "60"]) == redblood.resp.ok()
+        std.sys.Clock.Test.advance(std.time.seconds(2i64))
+        assert exec(mut s_vol, ["SET", "newk", "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"]) == redblood.resp.ok()
+        assert exec(mut s_vol, ["GET", "temp"]) == redblood.resp.Value.NullBulk
+        assert exec(mut s_vol, ["GET", "perm"]) == redblood.resp.bulk_str("pppppppppppppppppppppppppppppp")
+        assert exec(mut s_vol, ["GET", "newk"]) == redblood.resp.bulk_str("nnnnnnnnnnnnnnnnnnnnnnnnnnnnnn")
+    }
+}
+
+test "crc32c binary snapshot roundtrip and corruption detection" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/snap")?
+        let path = "/snap/dump.rdbl"
+
+        // Save all 5 types + TTL from a 64-shard store, reload into both Store and ShardedStore
+        let src = redblood.shard.ShardedStore.new()
+        defer src.release()
+        let now = redblood.store.now_ms()
+        let _ = exec_sharded_wire(src, ["SET", "skey", "hello-snap"], now)
+        let _ = exec_sharded_wire(src, ["SET", "expkey", "soon", "PX", "5000"], now)
+        let _ = exec_sharded_wire(src, ["RPUSH", "lkey", "a", "b", "c"], now)
+        let _ = exec_sharded_wire(src, ["HSET", "hkey", "f1", "v1", "f2", "v2"], now)
+        let _ = exec_sharded_wire(src, ["SADD", "setkey", "m1", "m2"], now)
+        let _ = exec_sharded_wire(src, ["ZADD", "zkey", "42.5", "player1", "99", "player2"], now)
+
+        let bytes = redblood.snapshot.save_sharded(path, src)?
+        assert bytes > 16u64
+
+        // Reload into single Store
+        let dst = redblood.store.Store.new()
+        let stats = redblood.snapshot.load_store(path, mut dst)?
+        assert stats.keys_loaded == 6u64
+        assert exec(mut dst, ["GET", "skey"]) == redblood.resp.bulk_str("hello-snap")
+        assert exec(mut dst, ["PTTL", "expkey"]) == redblood.resp.Value.Integer(5000i64)
+        assert exec(mut dst, ["LLEN", "lkey"]) == redblood.resp.Value.Integer(3i64)
+        assert exec(mut dst, ["HGET", "hkey", "f2"]) == redblood.resp.bulk_str("v2")
+        assert exec(mut dst, ["SCARD", "setkey"]) == redblood.resp.Value.Integer(2i64)
+        assert exec(mut dst, ["ZSCORE", "zkey", "player1"]) == redblood.resp.bulk_str("42.5")
+
+        // Flip 1 single bit in the snapshot file and assert CRC32C catches corruption!
+        let raw = std.sys.Fs.read(path)?
+        let corrupted = raw.clone()
+        corrupted[10] = corrupted[10] ^ 1u8
+        let bad_path = "/snap/corrupt.rdbl"
+        std.sys.Fs.write_atomic(bad_path, corrupted.view_of())?
+        let dst_bad = redblood.store.Store.new()
+        let got_crc_err = try {
+            let _ = redblood.snapshot.load_store(bad_path, mut dst_bad)?
+            false
+        } catch {
+            redblood.snapshot.SnapshotError.CorruptedChecksum => true,
+            redblood.snapshot.SnapshotError.BadMagic
+            | redblood.snapshot.SnapshotError.UnsupportedVersion
+            | redblood.snapshot.SnapshotError.Truncated => false,
+            _ => ?,
+        }
+        assert got_crc_err
+
+        // Corrupt magic header
+        let bad_magic = raw.clone()
+        bad_magic[0] = 88u8
+        let magic_path = "/snap/badmagic.rdbl"
+        std.sys.Fs.write_atomic(magic_path, bad_magic.view_of())?
+        let got_magic_err = try {
+            let _ = redblood.snapshot.load_store(magic_path, mut dst_bad)?
+            false
+        } catch {
+            redblood.snapshot.SnapshotError.BadMagic => true,
+            redblood.snapshot.SnapshotError.CorruptedChecksum
+            | redblood.snapshot.SnapshotError.UnsupportedVersion
+            | redblood.snapshot.SnapshotError.Truncated => false,
+            _ => ?,
+        }
+        assert got_magic_err
+    }
+}
+
+@overflow(wrap)
+fn fuzz_next(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+test "seeded fuzz resp parsers never trap on arbitrary or mutated input" (seed: u64) {
+    let rng = if seed == 0u64 { 987654321u64 } else { seed }
+    let spans = Vec.with_capacity<redblood.resp.Span>(16u64)
+    let buf = Vec.with_capacity<u8>(256u64)
+    let templates = [
+        "*1\r\n$4\r\nPING\r\n",
+        "*2\r\n$3\r\nGET\r\n$5\r\nhello\r\n",
+        "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n",
+        "*2\r\n$4\r\nINCR\r\n$3\r\nctr\r\n",
+        "SET \"a b\" 'c d'\r\n",
+        "*-1\r\n",
+        "*999999999\r\n",
+    ]
+    let checked: u64 = 0u64
+    for _ in 0..200u64 {
+        buf.clear()
+        let mode = fuzz_next(mut rng) % 3u64
+        if mode == 0u64 {
+            // Pure random bytes (0..64 bytes)
+            let len = fuzz_next(mut rng) % 65u64
+            for _ in 0..len {
+                buf.push((fuzz_next(mut rng) & 255u64).to_u8())
+            }
+        } else if mode == 1u64 {
+            // Mutated valid RESP template
+            let idx = fuzz_next(mut rng) % templates.len()
+            let t = std.bytes.of_str(templates[idx])
+            for b in t { buf.push(b) }
+            let muts = (fuzz_next(mut rng) % 4u64) + 1u64
+            for _ in 0..muts {
+                if !buf.is_empty() {
+                    let pos = fuzz_next(mut rng) % buf.len()
+                    buf[pos] = (fuzz_next(mut rng) & 255u64).to_u8()
+                }
+            }
+        } else {
+            // Truncated valid template
+            let idx = fuzz_next(mut rng) % templates.len()
+            let t = std.bytes.of_str(templates[idx])
+            let cut = fuzz_next(mut rng) % (t.len() + 1u64)
+            for j in 0..cut { buf.push(t[j]) }
+        }
+        let sl = buf.view_of()
+        let ok1 = match redblood.resp.parse_cmd_spans(sl, mut spans) {
+            .CompleteResp { consumed } | .CompleteInline { consumed } => consumed <= sl.len(),
+            .Incomplete | .Invalid { .. } => true,
+        }
+        let ok2 = match redblood.resp.parse_fast_cmd(sl, mut spans) {
+            .Fast { consumed, .. } | .GenericResp { consumed } | .GenericInline { consumed } => consumed <= sl.len(),
+            .Incomplete | .Invalid { .. } => true,
+        }
+        assert ok1 && ok2
+        checked = checked + 1u64
+    }
+    assert checked == 200u64
+}
+
+
+test "sharded execute_batch preserves exact ordering on mixed GET SET INCR on same key" {
+    provide { std.sys.Clock.Fixed } {
+        let s = redblood.shard.ShardedStore.new()
+        defer s.release()
+
+        // Interleave SET, GET, SET, GET, INCR, GET on the SAME key (same shard) + other keys
+        let wire = std.bytes.of_str(
+            "*3\r\n$3\r\nSET\r\n$3\r\nk:1\r\n$1\r\nA\r\n"
+        )
+        wire.push_str("*2\r\n$3\r\nGET\r\n$3\r\nk:1\r\n")
+        wire.push_str("*3\r\n$3\r\nSET\r\n$3\r\nk:1\r\n$1\r\nB\r\n")
+        wire.push_str("*2\r\n$3\r\nGET\r\n$3\r\nk:1\r\n")
+        wire.push_str("*3\r\n$3\r\nSET\r\n$3\r\nk:2\r\n$2\r\n10\r\n")
+        wire.push_str("*2\r\n$4\r\nINCR\r\n$3\r\nk:2\r\n")
+        wire.push_str("*2\r\n$3\r\nGET\r\n$3\r\nk:2\r\n")
+        wire.push_str("*2\r\n$3\r\nGET\r\n$3\r\nk:1\r\n")
+
+        let raw = wire.view_of()
+        let frames = Vec.new<redblood.shard.ParsedFrame>()
+        let all_spans = Vec.new<redblood.resp.Span>()
+        let tmp_spans = Vec.new<redblood.resp.Span>()
+        let off: u64 = 0u64
+        while off < raw.len() {
+            let rem = raw[off..raw.len()]
+            match redblood.resp.parse_fast_cmd(rem, mut tmp_spans) {
+                .Fast { op, consumed, k_start, k_end, v_start, v_end } => {
+                    let ks = off + k_start
+                    let ke = off + k_end
+                    let kh = redblood.compact.hash_key_bytes(raw[ks..ke])
+                    frames.push(redblood.shard.ParsedFrame {
+                        key_hash: kh,
+                        frame_start: off.to_u32(),
+                        frame_end: (off + consumed).to_u32(),
+                        k_start: ks.to_u32(),
+                        k_end: ke.to_u32(),
+                        v_start: (off + v_start).to_u32(),
+                        v_end: (off + v_end).to_u32(),
+                        span_start: 0u32,
+                        span_len: 0u32,
+                        op,
+                        shard_id: redblood.shard.shard_for_hash(kh).to_u8(),
+                        is_resp: true,
+                    })
+                    off = off + consumed
+                },
+                _ => assert false,
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        let aof = std.bytes.Bytes.new()
+        let sc = redblood.shard.BatchScratch.new()
+        s.execute_batch(raw, frames, all_spans, 0u64, mut out, false, mut aof, mut sc)
+        assert out.to_str()? == "+OK\r\n$1\r\nA\r\n+OK\r\n$1\r\nB\r\n+OK\r\n:11\r\n$2\r\n11\r\n$1\r\nB\r\n"
+    }
+}
+
+
+test "randomized mixed pipeline differential test: dependency-aware ShardedStore vs Store" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let single = redblood.store.Store.new()
+        let sharded = redblood.shard.ShardedStore.new()
+        defer sharded.release()
+
+        let rng = if seed == 0u64 { 133742069u64 } else { seed }
+        // Mix of inline keys (<=16B) and heap keys (>16B), plus small & large values
+        let keys = [
+            "k:0", "k:1", "k:2", "k:3", "k:4", "k:5",
+            "ctr:a", "ctr:b",
+            "long-heap-key-exceeding-sixteen-bytes:01",
+            "long-heap-key-exceeding-sixteen-bytes:02",
+        ]
+        let vals = [
+            "a", "hello", "0123456789abcdef", "42",
+            "this-is-a-longer-heap-allocated-string-payload-value",
+        ]
+
+        let wire = std.bytes.Bytes.with_capacity(8192u64)
+        let frames = Vec.with_capacity<redblood.shard.ParsedFrame>(64u64)
+        let all_spans = Vec.with_capacity<redblood.resp.Span>(256u64)
+        let tmp_spans = Vec.with_capacity<redblood.resp.Span>(16u64)
+        let out_single = std.bytes.Bytes.with_capacity(4096u64)
+        let out_sharded = std.bytes.Bytes.with_capacity(4096u64)
+        let aof_unused = std.bytes.Bytes.new()
+        let sc = redblood.shard.BatchScratch.new()
+
+        let batches_checked: u64 = 0u64
+        for _ in 0..20u64 {
+            wire.clear()
+            let batch_len = (fuzz_next(mut rng) % 32u64) + 8u64
+            for _ in 0..batch_len {
+                let kind = fuzz_next(mut rng) % 4u64
+                let k = keys[fuzz_next(mut rng) % keys.len()]
+                if kind == 0u64 {
+                    // GET
+                    wire.push_str("*2\r\n$3\r\nGET\r\n$")
+                    wire.push_u64(k.len())
+                    wire.push_str("\r\n")
+                    wire.push_str(k)
+                    wire.push_str("\r\n")
+                } else if kind == 1u64 {
+                    // SET
+                    let v = vals[fuzz_next(mut rng) % vals.len()]
+                    wire.push_str("*3\r\n$3\r\nSET\r\n$")
+                    wire.push_u64(k.len())
+                    wire.push_str("\r\n")
+                    wire.push_str(k)
+                    wire.push_str("\r\n$")
+                    wire.push_u64(v.len())
+                    wire.push_str("\r\n")
+                    wire.push_str(v)
+                    wire.push_str("\r\n")
+                } else if kind == 2u64 {
+                    // INCR on counter keys
+                    let ck = keys[6u64 + (fuzz_next(mut rng) % 2u64)]
+                    wire.push_str("*2\r\n$4\r\nINCR\r\n$")
+                    wire.push_u64(ck.len())
+                    wire.push_str("\r\n")
+                    wire.push_str(ck)
+                    wire.push_str("\r\n")
+                } else {
+                    // DEL (generic barrier mixed right in the middle!)
+                    wire.push_str("*2\r\n$3\r\nDEL\r\n$")
+                    wire.push_u64(k.len())
+                    wire.push_str("\r\n")
+                    wire.push_str(k)
+                    wire.push_str("\r\n")
+                }
+            }
+
+            let raw = wire.view_of()
+            out_single.clear()
+            out_sharded.clear()
+            frames.clear()
+            all_spans.clear()
+
+            // Run sequentially on single-threaded Store AND build ParsedFrame batch for ShardedStore
+            let off: u64 = 0u64
+            while off < raw.len() {
+                let rem = raw[off..raw.len()]
+                match redblood.resp.parse_fast_cmd(rem, mut tmp_spans) {
+                    .Fast { op, consumed, k_start, k_end, v_start, v_end } => {
+                        let frame_slice = raw[off..off + consumed]
+                        let _ = redblood.resp.parse_cmd_spans(frame_slice, mut tmp_spans)
+                        let _ = single.execute_spans(frame_slice, tmp_spans, 0u64, mut out_single)
+                        let ks = off + k_start
+                        let ke = off + k_end
+                        let kh = redblood.compact.hash_key_bytes(raw[ks..ke])
+                        frames.push(redblood.shard.ParsedFrame {
+                            key_hash: kh,
+                            frame_start: off.to_u32(),
+                            frame_end: (off + consumed).to_u32(),
+                            k_start: ks.to_u32(),
+                            k_end: ke.to_u32(),
+                            v_start: (off + v_start).to_u32(),
+                            v_end: (off + v_end).to_u32(),
+                            span_start: 0u32,
+                            span_len: 0u32,
+                            op,
+                            shard_id: redblood.shard.shard_for_hash(kh).to_u8(),
+                            is_resp: true,
+                        })
+                        off = off + consumed
+                    },
+                    .GenericResp { consumed } => {
+                        let frame_slice = raw[off..off + consumed]
+                        let _ = single.execute_spans(frame_slice, tmp_spans, 0u64, mut out_single)
+                        let sid = redblood.shard.classify_cmd(frame_slice, tmp_spans, sharded.seed)
+                        let sp_start = all_spans.len()
+                        for sp in tmp_spans { all_spans.push(sp) }
+                        frames.push(redblood.shard.ParsedFrame {
+                            key_hash: 0u64,
+                            frame_start: off.to_u32(),
+                            frame_end: (off + consumed).to_u32(),
+                            k_start: 0u32,
+                            k_end: 0u32,
+                            v_start: 0u32,
+                            v_end: 0u32,
+                            span_start: sp_start.to_u32(),
+                            span_len: tmp_spans.len().to_u32(),
+                            op: redblood.resp.OP_GENERIC,
+                            shard_id: sid.to_u8(),
+                            is_resp: true,
+                        })
+                        off = off + consumed
+                    },
+                    _ => assert false,
+                }
+            }
+
+            sharded.execute_batch(raw, frames, all_spans, 0u64, mut out_sharded, false, mut aof_unused, mut sc)
+            assert std.bytes.cmp(out_single.view_of(), out_sharded.view_of()) is .Equal
+            batches_checked = batches_checked + 1u64
+        }
+        assert batches_checked == 20u64
+    }
+}
+
+test "memory usage and config get parity" {
+    provide { std.sys.Clock.Fixed } {
+        let s = redblood.store.Store.with_limits(1048576u64, redblood.store.EvictionPolicy.AllKeysLru)
+        assert exec(mut s, ["SET", "short", "inline16bytes!!!"]) == redblood.resp.ok()
+        assert exec(mut s, ["SET", "longkey-exceeding-16b", "this-value-is-definitely-longer-than-sixteen-bytes"]) == redblood.resp.ok()
+        assert exec(mut s, ["MEMORY", "USAGE", "missing"]) == redblood.resp.Value.NullBulk
+        let short_u = match exec(mut s, ["MEMORY", "USAGE", "short"]) {
+            .Integer(n) => n,
+            _ => 0i64,
+        }
+        let long_u = match exec(mut s, ["MEMORY", "USAGE", "longkey-exceeding-16b"]) {
+            .Integer(n) => n,
+            _ => 0i64,
+        }
+        assert short_u == 37i64
+        assert long_u > short_u
+        match exec(mut s, ["CONFIG", "GET", "maxmemory*"]) {
+            .Array(items) => assert items.len() == 4u64,
+            _ => assert false,
+        }
+    }
+}
+
+
+test "31-bit LRU timestamp wraparound evicts genuinely oldest key" {
+    // 2^31 = 2147483648 ms (~24.86 days). Verify wraparound from 2^31 - 100 -> 50!
+    let old_ts: u64 = 2147483548u64 // 100ms before wrap
+    let new_ts: u64 = 2147483658u64 // 10ms after wrap (wraps to 10 in 31-bit clock)
+    let now_ts: u64 = 2147483698u64 // 50ms after wrap (wraps to 50 in 31-bit clock)
+    let m_old = redblood.compact.pack_meta(false, old_ts, 72u64)
+    let m_new = redblood.compact.pack_meta(false, new_ts, 72u64)
+    let idle_old = redblood.compact.meta_lru_idle_ms(m_old, now_ts)
+    let idle_new = redblood.compact.meta_lru_idle_ms(m_new, now_ts)
+    assert idle_old == 150u64
+    assert idle_new == 40u64
+    assert idle_old > idle_new
+}
+
+
+test "CompactTable architectures parity: PackedArenaSwiss vs CacheBucketTable vs SlabArenaSwiss" {
+    let t1 = redblood.compact_table.PackedArenaSwiss.new()
+    let t2 = redblood.compact_table.CacheBucketTable.new()
+    let t3 = redblood.compact_table.SlabArenaSwiss.new()
+    let out1 = std.bytes.Bytes.new()
+    let out2 = std.bytes.Bytes.new()
+    let out3 = std.bytes.Bytes.new()
+
+    // Insert 500 keys of variable sizes (short inline + long >128B), overwrite, delete, re-insert!
+    for i in 0..500u64 {
+        let ks = "key:"
+        std.text.push_u64(mut ks, i)
+        let kb = std.bytes.of_str(ks)
+        let kh = redblood.compact.hash_key_bytes(kb)
+        let vs = "val:"
+        std.text.push_u64(mut vs, i * 17u64)
+        if i % 10u64 == 0u64 {
+            // Long >128B value to test 9-byte header + overflow slab
+            for _ in 0..20u64 { vs.push("0123456789") }
+        }
+        let vb = std.bytes.of_str(vs)
+        t1.set(kb, kh, vb, i)
+        t2.set(kb, kh, vb, i)
+        t3.set(kb, kh, vb, i)
+    }
+
+    // Overwrite every 3rd key with shorter AND longer values; delete every 5th key
+    for i in 0..500u64 {
+        let ks = "key:"
+        std.text.push_u64(mut ks, i)
+        let kb = std.bytes.of_str(ks)
+        let kh = redblood.compact.hash_key_bytes(kb)
+        if i % 5u64 == 0u64 {
+            assert t1.del(kb, kh)
+            assert t2.del(kb, kh)
+            assert t3.del(kb, kh)
+        } else if i % 3u64 == 0u64 {
+            let vb = std.bytes.of_str("grown-overwrite-payload-longer-than-initial-value-1234567890")
+            t1.set(kb, kh, vb, 1000u64 + i)
+            t2.set(kb, kh, vb, 1000u64 + i)
+            t3.set(kb, kh, vb, 1000u64 + i)
+        } else if i % 2u64 == 0u64 {
+            let vb = std.bytes.of_str("tiny")
+            t1.set(kb, kh, vb, 1000u64 + i)
+            t2.set(kb, kh, vb, 1000u64 + i)
+            t3.set(kb, kh, vb, 1000u64 + i)
+        }
+    }
+
+    // Verify 100% byte-identical GET replies across all 3 engines on all 500 keys + misses!
+    for i in 0..550u64 {
+        let ks = "key:"
+        std.text.push_u64(mut ks, i)
+        let kb = std.bytes.of_str(ks)
+        let kh = redblood.compact.hash_key_bytes(kb)
+        out1.clear()
+        out2.clear()
+        out3.clear()
+        let h1 = t1.get_write_resp(kb, kh, mut out1)
+        let h2 = t2.get_write_resp(kb, kh, mut out2)
+        let h3 = t3.get_write_resp(kb, kh, mut out3)
+        assert h1 == h2 && h2 == h3
+        assert std.bytes.cmp(out1.view_of(), out2.view_of()) is .Equal
+        assert std.bytes.cmp(out1.view_of(), out3.view_of()) is .Equal
+    }
+    assert t1.len == 400u64 && t2.len == 400u64 && t3.len == 400u64
+}

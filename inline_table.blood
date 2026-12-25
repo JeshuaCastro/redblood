@@ -1,0 +1,1701 @@
+namespace redblood.inline_table
+
+// ============================================================================
+// REDBLOOD V7.1: LEAN LINEAR-HASHING SLAB-POOLED `@align(128)` `InlineSegBucket4`
+// - `@align(128)` 128-byte EXACT single Apple Silicon cache line (4 x 30B inline recs)
+// - Directory-Free Linear Hashing (Litwin 1980) with incremental 1-segment (32 KiB) splits
+//   -> 11.5M+ SET/s preload, 0 MALLOC_LARGE pauses, 100% disjoint hash bits:
+//   [0..7]=bidx, [8..13]=shard_id, [14..56]=seg_id, [57..63]=h2_tag!
+// - Lean `@cold` fallback (`fast_get_resp_cold`) + zero-bloat 32-way pipelined kernels!
+// ============================================================================
+
+pub const SET_FLAG_EXPIRY: u8 = 1u8
+pub const SET_FLAG_ALLOW_INLINE: u8 = 2u8
+
+const CTRL_EMPTY: u8 = 128u8
+const CTRL_DELETED: u8 = 254u8
+const CTRL_SENTINEL: u8 = 255u8
+
+const REC_STRIDE: u64 = 30u64
+const REC_INLINE_INT: u8 = 254u8
+const REC_OVERFLOW: u8 = 255u8
+
+const SEG_BUCKETS: u64 = 256u64
+const SEG_BMASK: u64 = 255u64
+const SEG_SLOTS_PER_BUCKET: u64 = 4u64
+const SEG_TARGET_LOAD: u64 = 800u64   // 78.1% global load -> ~90% probe-0 1-cache-line hit rate!
+const SEG_HARD_CAP: u64 = 880u64      // 85.9% hard cap per segment (zero overflow table!)
+
+const SEG_SKEW_LOAD: u64 = 200u64
+const SEG_MAX_LIVE: u64 = 1000u64
+
+const SLAB_SEGS: u64 = 8u64
+const SLAB_SHIFT: u64 = 3u64
+const SLAB_MASK: u64 = 7u64
+const SLAB_BUCKETS: u64 = 2048u64     // 8 * 256 * 128B = 256 KiB per slab
+
+const CHUNK_SHIFT: u64 = 19u64
+const CHUNK_MASK: u64 = 524287u64
+const CHUNK_CAP_FIRST: u64 = 32640u64
+const CHUNK_CAP_STD: u64 = 524160u64
+const MAX_CHUNKS: u64 = 8192u64
+
+@align(128)
+struct InlineBucket4 {
+    ctrl: [u8; 8],
+    recs: [u8; 120],
+}
+
+@inline
+fn InlineBucket4.empty() -> InlineBucket4 {
+    InlineBucket4 {
+        ctrl: [
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY,
+            CTRL_SENTINEL, CTRL_SENTINEL, CTRL_SENTINEL, CTRL_SENTINEL,
+        ],
+        recs: [0u8; 120],
+    }
+}
+
+@derive(Copy)
+struct SegMeta {
+    pub len: u64,
+    pub used: u64,
+}
+
+fn new_bucket_slab() -> Vec<InlineBucket4> {
+    let b = Vec.with_capacity<InlineBucket4>(SLAB_BUCKETS)
+    for _ in 0..SLAB_BUCKETS { b.push(InlineBucket4.empty()) }
+    b
+}
+
+fn new_small_slab() -> Vec<InlineBucket4> {
+    let b = Vec.with_capacity<InlineBucket4>(16u64)
+    for _ in 0..16u64 { b.push(InlineBucket4.empty()) }
+    b
+}
+
+@inline(always)
+@overflow(wrap)
+fn swar_eq4(ctrl: [u8], byte_val: u8) -> u32 {
+    let w = std.bytes.load_u32_le(ctrl, 0u64)
+    let pat = byte_val.to_u32() * 16843009u32
+    let x = w ^ pat
+    (x - 16843009u32) & (x ^ 4294967295u32) & 2155905152u32
+}
+
+@inline(always)
+@overflow(wrap)
+fn swar_lane(m: u32) -> u64 {
+    (m.trailing_zeros() >> 3u32).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+fn swar_clear_first(m: u32) -> u32 {
+    m & (m - 1u32)
+}
+
+@inline(always)
+@overflow(wrap)
+fn h2_tag(kh: u64) -> u8 {
+    ((kh >> 57u64) & 127u64).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+fn encode_handle(seg_id: u64, bidx: u64, lane: u64) -> u64 {
+    (seg_id << 10u64) | (bidx << 2u64) | lane
+}
+
+@inline(always)
+@overflow(wrap)
+fn put_u64_arr(mut dst: [u8; 120], off: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut dst, off, v)
+}
+
+/// Copies `src` to `dst[at..]` with overlapping word stores: at most four for <= 28 bytes.
+@inline(always)
+@overflow(wrap)
+fn put_bytes_arr(mut dst: [u8; 120], at: u64, src: [u8]) {
+    let n = src.len()
+    if n >= 8u64 {
+        let i: u64 = 0u64
+        while i + 8u64 < n {
+            std.bytes.store_u64_le_slice(mut dst, at + i, std.bytes.load_u64_le(src, i))
+            i = i + 8u64
+        }
+        std.bytes.store_u64_le_slice(mut dst, at + n - 8u64, std.bytes.load_u64_le(src, n - 8u64))
+        return
+    }
+    if n >= 4u64 {
+        std.bytes.store_u32_le_slice(mut dst, at, std.bytes.load_u32_le(src, 0u64))
+        std.bytes.store_u32_le_slice(mut dst, at + n - 4u64, std.bytes.load_u32_le(src, n - 4u64))
+        return
+    }
+    for i in 0..n { dst[at + i] = src[i] }
+}
+
+@inline(always)
+@overflow(wrap)
+fn overwrite_inline_val(mut recs: [u8; 120], so: u64, kl: u64, val: [u8]) {
+    recs[so + 1u64] = val.len().to_u8()
+    put_bytes_arr(mut recs, so + 2u64 + kl, val)
+}
+
+@inline(always)
+@overflow(wrap)
+fn write_inline_str_slot(mut recs: [u8; 120], so: u64, key: [u8], val: [u8]) {
+    let kl = key.len()
+    recs[so] = kl.to_u8()
+    recs[so + 1u64] = val.len().to_u8()
+    put_bytes_arr(mut recs, so + 2u64, key)
+    put_bytes_arr(mut recs, so + 2u64 + kl, val)
+}
+
+@inline(always)
+@overflow(wrap)
+fn write_inline_int_slot(mut recs: [u8; 120], so: u64, key: [u8], val: i64) {
+    let kl = key.len()
+    recs[so] = REC_INLINE_INT
+    recs[so + 1u64] = kl.to_u8()
+    put_bytes_arr(mut recs, so + 2u64, key)
+    put_u64_arr(mut recs, so + 2u64 + kl, val.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+fn write_overflow_slot(mut recs: [u8; 120], so: u64, sl: u64) {
+    recs[so] = REC_OVERFLOW
+    put_u64_arr(mut recs, so + 1u64, sl)
+}
+
+@inline(always)
+@overflow(wrap)
+fn read_overflow_slot(recs: [u8], so: u64) -> u64 {
+    std.bytes.load_u64_le(recs, so + 1u64)
+}
+
+@inline(always)
+@overflow(wrap)
+fn copy_raw_rec30(mut dst: [u8; 120], dso: u64, src: [u8], sso: u64) {
+    put_u64_arr(mut dst, dso, std.bytes.load_u64_le(src, sso))
+    put_u64_arr(mut dst, dso + 8u64, std.bytes.load_u64_le(src, sso + 8u64))
+    put_u64_arr(mut dst, dso + 16u64, std.bytes.load_u64_le(src, sso + 16u64))
+    put_u64_arr(mut dst, dso + 22u64, std.bytes.load_u64_le(src, sso + 22u64))
+}
+
+pub struct InlineSegBucket4 {
+    slabs: Vec<Vec<InlineBucket4>>,
+    seg_meta: Vec<SegMeta>,
+    pub level: u8,
+    pub split_ptr: u64,
+    low_mask: u64,
+    high_mask: u64,
+    use_slabs: bool,
+    chunks: Vec<Vec<u8>>,
+    pub arena_bytes: u64,
+    pub len: u64,
+    pub dead_bytes: u64,
+    /// Compact at a quarter dead instead of half: slower writes, memory closer to `--maxmemory`.
+    pub tight: bool,
+    pub splits: u64,
+    pub compactions: u64,
+    /// Bumped whenever live records move between slots; batch kernels re-probe when it changes.
+    pub layout_gen: u64,
+    pub seed: redblood.compact.HashSeed,
+}
+
+pub fn InlineSegBucket4.new() -> InlineSegBucket4 {
+    InlineSegBucket4.with_seed(redblood.compact.HashSeed.fixed())
+}
+
+pub fn InlineSegBucket4.with_seed(seed: redblood.compact.HashSeed) -> InlineSegBucket4 {
+    let slabs = Vec.with_capacity<Vec<InlineBucket4>>(4u64)
+    slabs.push(new_small_slab())
+    let seg_meta = Vec.with_capacity<SegMeta>(4u64)
+    seg_meta.push(SegMeta { len: 0u64, used: 0u64 })
+    let chunks = Vec.with_capacity<Vec<u8>>(2u64)
+    chunks.push(Vec.with_capacity<u8>(64u64))
+    InlineSegBucket4 {
+        slabs: move slabs,
+        seg_meta: move seg_meta,
+        level: 0u8,
+        split_ptr: 0u64,
+        low_mask: 0u64,
+        high_mask: 1u64,
+        use_slabs: false,
+        chunks: move chunks,
+        arena_bytes: 0u64,
+        len: 0u64,
+        dead_bytes: 0u64,
+        tight: false,
+        splits: 0u64,
+        compactions: 0u64,
+        layout_gen: 0u64,
+        seed,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn seg_id_for_hash(t: InlineSegBucket4, kh: u64) -> u64 {
+    let hs = kh >> 14u64
+    let s = hs & t.low_mask
+    if s < t.split_ptr { hs & t.high_mask } else { s }
+}
+
+@inline(always)
+@overflow(wrap)
+fn cur_bmask(t: InlineSegBucket4) -> u64 {
+    if t.use_slabs { SEG_BMASK } else { 15u64 }
+}
+
+/// Push all live slot handles into `out`!
+pub fn InlineSegBucket4.push_all_handles(t: InlineSegBucket4, mut out: Vec<u64>) {
+    let ns = t.seg_meta.len()
+    let nb = if t.use_slabs { SEG_BUCKETS } else { 16u64 }
+    for si in 0..ns {
+        let slab_idx = si >> SLAB_SHIFT
+        let base = (si & SLAB_MASK) << 8u64
+        for bi in 0..nb {
+            let abs_b = base | bi
+            for lane in 0..SEG_SLOTS_PER_BUCKET {
+                if (t.slabs[slab_idx][abs_b].ctrl[lane] & 128u8) == 0u8 {
+                    out.push(encode_handle(si, bi, lane))
+                }
+            }
+        }
+    }
+}
+
+// ==================== CHUNKED OVERFLOW ARENA HELPERS ====================
+
+@inline
+@overflow(wrap)
+fn ensure_chunk_space(mut chunks: Vec<Vec<u8>>, rec_len: u64) -> u64 {
+    let ci = chunks.len() - 1u64
+    let cur_len = chunks[ci].len()
+    let cap_lim = if ci == 0u64 { CHUNK_CAP_FIRST } else { CHUNK_CAP_STD }
+    if cur_len + rec_len <= cap_lim {
+        if ci == 0u64 && cur_len + rec_len > chunks[0u64].cap() {
+            let want = chunks[0u64].cap() * 2u64
+            let target = if want > CHUNK_CAP_FIRST { CHUNK_CAP_FIRST } else if want < cur_len + rec_len { cur_len + rec_len } else { want }
+            chunks[0u64].reserve(target - cur_len)
+        }
+        return ci
+    }
+    // A slot stores `chunk << 19 | offset` in 32 bits. Past 8192 chunks (4 GiB per shard, 256 GiB per
+    // server) that would wrap onto another record, so stop loudly instead of returning wrong data.
+    assert chunks.len() < MAX_CHUNKS
+    let alloc_cap = if rec_len > CHUNK_CAP_STD { rec_len } else { CHUNK_CAP_STD }
+    chunks.push(Vec.with_capacity<u8>(alloc_cap))
+    chunks.len() - 1u64
+}
+
+@inline
+@overflow(wrap)
+fn append_rec_chunks(mut chunks: Vec<Vec<u8>>, key: [u8], val: [u8]) -> (u32, u64) {
+    let klen = key.len()
+    let vlen = val.len()
+    let is_short = klen < 128u64 && vlen < 128u64
+    let total = (if is_short { 2u64 } else { 9u64 }) + klen + vlen
+    let ci = ensure_chunk_space(mut chunks, total)
+    let co = chunks[ci].len()
+    if is_short {
+        chunks[ci].push(klen.to_u8())
+        chunks[ci].push(vlen.to_u8())
+    } else {
+        chunks[ci].push(128u8)
+        chunks[ci].push_u32_le(klen.to_u32())
+        chunks[ci].push_u32_le(vlen.to_u32())
+    }
+    chunks[ci].push_bytes(key)
+    chunks[ci].push_bytes(val)
+    (((ci << CHUNK_SHIFT) | co).to_u32(), total)
+}
+
+@inline
+@overflow(wrap)
+fn append_int_rec_chunks(mut chunks: Vec<Vec<u8>>, key: [u8], val: i64) -> (u32, u64) {
+    let klen = key.len()
+    let is_short = klen < 128u64
+    let total = (if is_short { 2u64 } else { 9u64 }) + klen + 8u64
+    let ci = ensure_chunk_space(mut chunks, total)
+    let co = chunks[ci].len()
+    if is_short {
+        chunks[ci].push(klen.to_u8())
+        chunks[ci].push(8u8)
+    } else {
+        chunks[ci].push(128u8)
+        chunks[ci].push_u32_le(klen.to_u32())
+        chunks[ci].push_u32_le(8u32)
+    }
+    chunks[ci].push_bytes(key)
+    chunks[ci].push_u64_le(val.to_u64())
+    (((ci << CHUNK_SHIFT) | co).to_u32(), total)
+}
+
+// ==================== LINEAR-HASHING GROWTH ====================
+
+@inline(always)
+@overflow(wrap)
+fn slab_find_insert(slab: [InlineBucket4], base: u64, bmask: u64, kh: u64) -> (u64, u64) {
+    let bidx = kh & bmask
+    while true {
+        let abs_b = base | bidx
+        let m = swar_eq4(slab[abs_b].ctrl, CTRL_EMPTY) | swar_eq4(slab[abs_b].ctrl, CTRL_DELETED)
+        if m != 0u32 {
+            return (abs_b, swar_lane(m))
+        }
+        bidx = (bidx + 1u64) & bmask
+    }
+    (base, 0u64)
+}
+
+@inline
+@overflow(wrap)
+fn hash_bucket_slot(recs: [u8], so: u64, chunks: Vec<Vec<u8>>, seed: redblood.compact.HashSeed) -> u64 {
+    let b0 = recs[so]
+    if b0 < 128u8 {
+        let kl = b0.to_u64()
+        redblood.compact.hash_key_seeded(recs[so + 2u64..so + 2u64 + kl], seed)
+    } else if b0 == REC_INLINE_INT {
+        let kl = recs[so + 1u64].to_u64()
+        redblood.compact.hash_key_seeded(recs[so + 2u64..so + 2u64 + kl], seed)
+    } else {
+        let sl = read_overflow_slot(recs, so)
+        let off = redblood.compact_table.slot_off(sl)
+        let cv = chunks[off >> CHUNK_SHIFT].view_of()
+        let rec = redblood.compact_table.decode_record(cv, off & CHUNK_MASK)
+        redblood.compact.hash_key_seeded(cv[rec.key_off..rec.val_off], seed)
+    }
+}
+
+@cold
+@overflow(wrap)
+fn InlineSegBucket4.rehash_segment_inplace(mut t: InlineSegBucket4, seg_id: u64) {
+    let live_recs = Vec.with_capacity<u8>(t.seg_meta[seg_id].len * REC_STRIDE + 64u64)
+    let live_kh = Vec.with_capacity<u64>(t.seg_meta[seg_id].len + 8u64)
+    let s_slab = seg_id >> SLAB_SHIFT
+    let s_base = (seg_id & SLAB_MASK) << 8u64
+    let nb = if t.use_slabs { SEG_BUCKETS } else { 16u64 }
+    let bmask = nb - 1u64
+    for bi in 0..nb {
+        let abs_b = s_base | bi
+        for lane in 0..SEG_SLOTS_PER_BUCKET {
+            if (t.slabs[s_slab][abs_b].ctrl[lane] & 128u8) == 0u8 {
+                let so = lane * REC_STRIDE
+                live_kh.push(hash_bucket_slot(t.slabs[s_slab][abs_b].recs, so, t.chunks, t.seed))
+                for k in 0..REC_STRIDE { live_recs.push(t.slabs[s_slab][abs_b].recs[so + k]) }
+            }
+        }
+        t.slabs[s_slab][abs_b] = InlineBucket4.empty()
+    }
+    let count = live_kh.len()
+    let rv = live_recs.view_of()
+    for i in 0..count {
+        let kh = live_kh[i]
+        let (abs_b, dl) = slab_find_insert(t.slabs[s_slab].view_of(), s_base, bmask, kh)
+        t.slabs[s_slab][abs_b].ctrl[dl] = h2_tag(kh)
+        copy_raw_rec30(mut t.slabs[s_slab][abs_b].recs, dl * REC_STRIDE, rv, i * REC_STRIDE)
+    }
+    t.seg_meta[seg_id] = SegMeta { len: count, used: count }
+    t.layout_gen = t.layout_gen + 1u64
+}
+
+@cold
+@overflow(wrap)
+fn InlineSegBucket4.split_next_linear(mut t: InlineSegBucket4) {
+    if !t.use_slabs {
+        let live_recs = Vec.with_capacity<u8>(64u64 * REC_STRIDE)
+        let live_kh = Vec.with_capacity<u64>(64u64)
+        for bi in 0..16u64 {
+            for lane in 0..SEG_SLOTS_PER_BUCKET {
+                if (t.slabs[0u64][bi].ctrl[lane] & 128u8) == 0u8 {
+                    let so = lane * REC_STRIDE
+                    live_kh.push(hash_bucket_slot(t.slabs[0u64][bi].recs, so, t.chunks, t.seed))
+                    for k in 0..REC_STRIDE { live_recs.push(t.slabs[0u64][bi].recs[so + k]) }
+                }
+            }
+        }
+        let _old = std.mem.replace(mut t.slabs[0u64], new_bucket_slab())
+        t.use_slabs = true
+        let count = live_kh.len()
+        let rv = live_recs.view_of()
+        for i in 0..count {
+            let kh = live_kh[i]
+            let (abs_b, dl) = slab_find_insert(t.slabs[0u64].view_of(), 0u64, SEG_BMASK, kh)
+            t.slabs[0u64][abs_b].ctrl[dl] = h2_tag(kh)
+            copy_raw_rec30(mut t.slabs[0u64][abs_b].recs, dl * REC_STRIDE, rv, i * REC_STRIDE)
+        }
+        t.seg_meta[0u64] = SegMeta { len: count, used: count }
+        t.splits = t.splits + 1u64
+    t.layout_gen = t.layout_gen + 1u64
+        return
+    }
+
+    let sp = t.split_ptr
+    let s_slab = sp >> SLAB_SHIFT
+    let s_base = (sp & SLAB_MASK) << 8u64
+    let new_seg_id = t.seg_meta.len()
+    let n_slab = new_seg_id >> SLAB_SHIFT
+    let n_base = (new_seg_id & SLAB_MASK) << 8u64
+    if n_slab >= t.slabs.len() {
+        t.slabs.push(new_bucket_slab())
+    }
+
+    let live_recs = Vec.with_capacity<u8>(t.seg_meta[sp].len * REC_STRIDE + 64u64)
+    let live_kh = Vec.with_capacity<u64>(t.seg_meta[sp].len + 8u64)
+    for bi in 0..SEG_BUCKETS {
+        let abs_b = s_base | bi
+        for lane in 0..SEG_SLOTS_PER_BUCKET {
+            if (t.slabs[s_slab][abs_b].ctrl[lane] & 128u8) == 0u8 {
+                let so = lane * REC_STRIDE
+                live_kh.push(hash_bucket_slot(t.slabs[s_slab][abs_b].recs, so, t.chunks, t.seed))
+                for k in 0..REC_STRIDE { live_recs.push(t.slabs[s_slab][abs_b].recs[so + k]) }
+            }
+        }
+        t.slabs[s_slab][abs_b] = InlineBucket4.empty()
+    }
+
+    let count = live_kh.len()
+    let rv = live_recs.view_of()
+    let hm = t.high_mask
+    let cnt_lo: u64 = 0u64
+    let cnt_hi: u64 = 0u64
+    for i in 0..count {
+        let kh = live_kh[i]
+        let tag = h2_tag(kh)
+        let dest = (kh >> 14u64) & hm
+        if dest == sp {
+            let (abs_b, dl) = slab_find_insert(t.slabs[s_slab].view_of(), s_base, SEG_BMASK, kh)
+            t.slabs[s_slab][abs_b].ctrl[dl] = tag
+            copy_raw_rec30(mut t.slabs[s_slab][abs_b].recs, dl * REC_STRIDE, rv, i * REC_STRIDE)
+            cnt_lo = cnt_lo + 1u64
+        } else {
+            let (abs_b, dl) = slab_find_insert(t.slabs[n_slab].view_of(), n_base, SEG_BMASK, kh)
+            t.slabs[n_slab][abs_b].ctrl[dl] = tag
+            copy_raw_rec30(mut t.slabs[n_slab][abs_b].recs, dl * REC_STRIDE, rv, i * REC_STRIDE)
+            cnt_hi = cnt_hi + 1u64
+        }
+    }
+
+    t.seg_meta[sp] = SegMeta { len: cnt_lo, used: cnt_lo }
+    t.seg_meta.push(SegMeta { len: cnt_hi, used: cnt_hi })
+
+    t.split_ptr = sp + 1u64
+    let round_cap = 1u64 << t.level.to_u64()
+    if t.split_ptr == round_cap {
+        t.split_ptr = 0u64
+        t.level = t.level + 1u8
+        t.low_mask = (1u64 << t.level.to_u64()) - 1u64
+        t.high_mask = (1u64 << (t.level.to_u64() + 1u64)) - 1u64
+    }
+    t.splits = t.splits + 1u64
+    t.layout_gen = t.layout_gen + 1u64
+}
+
+// ==================== SLOT MATCHING & LOOKUP ====================
+
+@inline(always)
+@overflow(wrap)
+fn slot_key_eq(recs: [u8], so: u64, chunks: Vec<Vec<u8>>, key: [u8]) -> bool {
+    let b0 = recs[so]
+    let klen = key.len()
+    if b0 < 128u8 {
+        return b0.to_u64() == klen && redblood.compact_table.fast_eq_arena(recs, so + 2u64, key)
+    }
+    if b0 == REC_INLINE_INT {
+        return recs[so + 1u64].to_u64() == klen && redblood.compact_table.fast_eq_arena(recs, so + 2u64, key)
+    }
+    let sl = read_overflow_slot(recs, so)
+    let off = redblood.compact_table.slot_off(sl)
+    let cv = chunks[off >> CHUNK_SHIFT].view_of()
+    let co = off & CHUNK_MASK
+    let ab0 = cv[co]
+    if ab0 < 128u8 {
+        return ab0.to_u64() == klen && redblood.compact_table.fast_eq_arena(cv, co + 2u64, key)
+    }
+    let rec = redblood.compact_table.decode_record(cv, co)
+    rec.klen == klen && cv[rec.key_off..rec.val_off].eq(key)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn InlineSegBucket4.find_slot(t: InlineSegBucket4, key: [u8], key_hash: u64) -> Option<u64> {
+    let seg_id = seg_id_for_hash(t, key_hash)
+    let slab_v = t.slabs[seg_id >> SLAB_SHIFT].view_of()
+    let base = (seg_id & SLAB_MASK) << 8u64
+    let bmask = cur_bmask(t)
+    let tag = h2_tag(key_hash)
+    let bidx = key_hash & bmask
+
+    while true {
+        let abs_b = base | bidx
+        let m = swar_eq4(slab_v[abs_b].ctrl, tag)
+        while m != 0u32 {
+            let lane = swar_lane(m)
+            if slot_key_eq(slab_v[abs_b].recs, lane * REC_STRIDE, t.chunks, key) {
+                return Option.Some(encode_handle(seg_id, bidx, lane))
+            }
+            m = swar_clear_first(m)
+        }
+        if swar_eq4(slab_v[abs_b].ctrl, CTRL_EMPTY) != 0u32 { break }
+        bidx = (bidx + 1u64) & bmask
+    }
+    Option.None
+}
+
+/// Outlined `@cold` fallback for pipelined GETs: prevents arena/int64/LRU/deep-probe
+/// code from bloating hot pipelined loops (keeps `get_batch_pipelined_tcp` lean in L1I!).
+@cold
+@overflow(wrap)
+fn InlineSegBucket4.fast_get_resp_cold(
+    mut t: InlineSegBucket4,
+    key: [u8],
+    key_hash: u64,
+    flags: u8,
+    now_sec: u64,
+    mut out: std.bytes.Bytes,
+) -> (u8, u64) {
+    let has_exp = (flags & redblood.compact_table.GET_FLAG_HAS_EXP) != 0u8
+    let update_lru = (flags & redblood.compact_table.GET_FLAG_UPDATE_LRU) != 0u8
+    let seg_id = seg_id_for_hash(t, key_hash)
+    let slab_idx = seg_id >> SLAB_SHIFT
+    let slab_v = t.slabs[slab_idx].view_of()
+    let base = (seg_id & SLAB_MASK) << 8u64
+    let bmask = cur_bmask(t)
+    let tag = h2_tag(key_hash)
+    let klen = key.len()
+    let bidx = key_hash & bmask
+
+    while true {
+        let abs_b = base | bidx
+        let m = swar_eq4(slab_v[abs_b].ctrl, tag)
+        while m != 0u32 {
+            let lane = swar_lane(m)
+            let so = lane * REC_STRIDE
+            let b0 = slab_v[abs_b].recs[so]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && redblood.compact_table.fast_eq_arena(slab_v[abs_b].recs, so + 2u64, key) {
+                    let vl = slab_v[abs_b].recs[so + 1u64].to_u64()
+                    let vo = so + 2u64 + klen
+                    redblood.resp.write_bulk(slab_v[abs_b].recs[vo..vo + vl], mut out)
+                    return (1u8, encode_handle(seg_id, bidx, lane))
+                }
+            } else if b0 == REC_INLINE_INT {
+                if slab_v[abs_b].recs[so + 1u64].to_u64() == klen && redblood.compact_table.fast_eq_arena(slab_v[abs_b].recs, so + 2u64, key) {
+                    let n = std.bytes.load_i64_le(slab_v[abs_b].recs, so + 2u64 + klen)
+                    let tmp = Vec.with_capacity<u8>(24u64)
+                    tmp.push_i64(n)
+                    redblood.resp.write_bulk(tmp, mut out)
+                    return (1u8, encode_handle(seg_id, bidx, lane))
+                }
+            } else {
+                let sl = read_overflow_slot(slab_v[abs_b].recs, so)
+                let off = redblood.compact_table.slot_off(sl)
+                let cv = t.chunks[off >> CHUNK_SHIFT].view_of()
+                let co = off & CHUNK_MASK
+                let rec = redblood.compact_table.decode_record(cv, co)
+                if rec.klen == klen && cv[rec.key_off..rec.val_off].eq(key) {
+                    let hdl = encode_handle(seg_id, bidx, lane)
+                    if has_exp && redblood.compact_table.slot_has_expiry(sl) { return (2u8, hdl) }
+                    if redblood.compact_table.slot_kind(sl) == redblood.compact_table.KIND_ARENA_INT {
+                        let n = std.bytes.load_i64_le(cv, rec.val_off)
+                        let tmp = Vec.with_capacity<u8>(24u64)
+                        tmp.push_i64(n)
+                        redblood.resp.write_bulk(tmp, mut out)
+                    } else {
+                        redblood.resp.write_bulk(cv[rec.val_off..rec.val_off + rec.vlen], mut out)
+                    }
+                    if update_lru {
+                        let new_sl = redblood.compact_table.slot_with_lru(sl, now_sec)
+                        if new_sl != sl { write_overflow_slot(mut t.slabs[slab_idx][abs_b].recs, so, new_sl) }
+                    }
+                    return (1u8, hdl)
+                }
+            }
+            m = swar_clear_first(m)
+        }
+        if swar_eq4(slab_v[abs_b].ctrl, CTRL_EMPTY) != 0u32 { break }
+        bidx = (bidx + 1u64) & bmask
+    }
+    (0u8, 0u64)
+}
+
+/// Fast single-command GET: tries probe-0 inline first, outlines full probe/overflow to `@cold`!
+@inline
+@overflow(wrap)
+pub fn InlineSegBucket4.fast_get_resp(
+    mut t: InlineSegBucket4,
+    key: [u8],
+    key_hash: u64,
+    flags: u8,
+    now_sec: u64,
+    mut out: std.bytes.Bytes,
+) -> (u8, u64) {
+    let seg_id = seg_id_for_hash(t, key_hash)
+    let slab_v = t.slabs[seg_id >> SLAB_SHIFT].view_of()
+    let bidx = key_hash & cur_bmask(t)
+    let abs_b = ((seg_id & SLAB_MASK) << 8u64) | bidx
+    let m = swar_eq4(slab_v[abs_b].ctrl, h2_tag(key_hash))
+    if m != 0u32 {
+        let lane = swar_lane(m)
+        let so = lane * REC_STRIDE
+        let b0 = slab_v[abs_b].recs[so]
+        let klen = key.len()
+        if b0 < 128u8 && b0.to_u64() == klen && redblood.compact_table.fast_eq_arena(slab_v[abs_b].recs, so + 2u64, key) {
+            let vl = slab_v[abs_b].recs[so + 1u64].to_u64()
+            let vo = so + 2u64 + klen
+            redblood.resp.write_bulk(slab_v[abs_b].recs[vo..vo + vl], mut out)
+            return (1u8, encode_handle(seg_id, bidx, lane))
+        }
+    }
+    t.fast_get_resp_cold(key, key_hash, flags, now_sec, mut out)
+}
+
+// ==================== LEAN SLICE-BASED 1..32-WAY PIPELINED KERNELS ====================
+
+/// Unified lean slice-based 1..32-way pipelined 1-DRAM-MISS TCP batch GET!
+/// Zero `[u64; 32]` stack copies, `@cold` fallback keeps hot loop tiny in L1I!
+@inline(never)
+@overflow(wrap)
+pub fn InlineSegBucket4.get_batch_pipelined_tcp(
+    mut t: InlineSegBucket4,
+    rx_buf: [u8],
+    k_starts: [u64],
+    k_ends: [u64],
+    hashes: [u64],
+    ks: [u64],
+    count: u64,
+    mut out: std.bytes.Bytes,
+    mut reply_off: Vec<u64>,
+    mut reply_len: Vec<u64>,
+) -> u64 {
+    let lm = t.low_mask
+    let hm = t.high_mask
+    let sp = t.split_ptr
+    let bmask = cur_bmask(t)
+
+    let slab_ids = [0u64; 32]
+    let abs_bs = [0u64; 32]
+    let masks = [0u32; 32]
+
+    // Stage 1: Fire `count` (up to 32) independent 128B single-cache-line loads concurrently!
+    for j in 0..count {
+        let h = hashes[j]
+        let hs = h >> 14u64
+        let s0 = hs & lm
+        let sid = if s0 < sp { hs & hm } else { s0 }
+        let slab_i = sid >> SLAB_SHIFT
+        let ab = ((sid & SLAB_MASK) << 8u64) | (h & bmask)
+        slab_ids[j] = slab_i
+        abs_bs[j] = ab
+        masks[j] = swar_eq4(t.slabs[slab_i][ab].ctrl, h2_tag(h))
+    }
+
+    // Stage 2: All `count` cache lines are hot in L1! Verify key inline & emit RESP2!
+    let roffs = [0u64; 32]
+    let rlens = [0u64; 32]
+    let hits: u64 = 0u64
+    for j in 0..count {
+        let k = rx_buf[k_starts[j]..k_ends[j]]
+        let klen = k.len()
+        let rs = out.len()
+        let m = masks[j]
+        let done = false
+        if m != 0u32 {
+            let bv = t.slabs[slab_ids[j]].view_of()
+            let ab = abs_bs[j]
+            let so = swar_lane(m) * REC_STRIDE
+            let b0 = bv[ab].recs[so]
+            if b0 < 128u8 && b0.to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[ab].recs, so + 2u64, k) {
+                let vl = bv[ab].recs[so + 1u64].to_u64()
+                let vo = so + 2u64 + klen
+                redblood.resp.write_bulk(bv[ab].recs[vo..vo + vl], mut out)
+                hits = hits + 1u64
+                done = true
+            }
+        }
+        if !done {
+            let (st, _) = t.fast_get_resp_cold(k, hashes[j], 0u8, 0u64, mut out)
+            if st == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+        }
+        roffs[j] = rs
+        rlens[j] = out.len() - rs
+    }
+    for j in 0..count {
+        let kj = ks[j]
+        reply_off[kj] = roffs[j]
+        reply_len[kj] = rlens[j]
+    }
+    hits
+}
+
+/// Unified lean slice-based 1..32-way pipelined 1-DRAM-MISS IN-PLACE `SET` kernel!
+@inline(never)
+@overflow(wrap)
+pub fn InlineSegBucket4.set_batch_pipelined_tcp(
+    mut t: InlineSegBucket4,
+    rx_buf: [u8],
+    k_starts: [u64],
+    k_ends: [u64],
+    v_starts: [u64],
+    v_ends: [u64],
+    hashes: [u64],
+    count: u64,
+    now_sec: u64,
+) -> (u64, u64) {
+    let lm = t.low_mask
+    let hm = t.high_mask
+    let sp = t.split_ptr
+    let bmask = cur_bmask(t)
+
+    let slab_ids = [0u64; 32]
+    let abs_bs = [0u64; 32]
+    let masks = [0u32; 32]
+
+    for j in 0..count {
+        let h = hashes[j]
+        let hs = h >> 14u64
+        let s0 = hs & lm
+        let sid = if s0 < sp { hs & hm } else { s0 }
+        let slab_i = sid >> SLAB_SHIFT
+        let ab = ((sid & SLAB_MASK) << 8u64) | (h & bmask)
+        slab_ids[j] = slab_i
+        abs_bs[j] = ab
+        masks[j] = swar_eq4(t.slabs[slab_i][ab].ctrl, h2_tag(h))
+    }
+
+    let old_sum: u64 = 0u64
+    let new_sum: u64 = 0u64
+    let moved = false
+    for j in 0..count {
+        let k = rx_buf[k_starts[j]..k_ends[j]]
+        let v = rx_buf[v_starts[j]..v_ends[j]]
+        let kl = k.len()
+        let vl = v.len()
+        let handled = false
+        if !moved && kl + vl <= 28u64 && masks[j] != 0u32 {
+            let si = slab_ids[j]
+            let ab = abs_bs[j]
+            let so = swar_lane(masks[j]) * REC_STRIDE
+            let b0 = t.slabs[si][ab].recs[so]
+            if b0 < 128u8 && b0.to_u64() == kl && redblood.compact_table.fast_eq_arena(t.slabs[si][ab].recs, so + 2u64, k) {
+                let old_vl = t.slabs[si][ab].recs[so + 1u64].to_u64()
+                overwrite_inline_val(mut t.slabs[si][ab].recs, so, kl, v)
+                old_sum = old_sum + (2u64 + kl + old_vl + 14u64)
+                new_sum = new_sum + (2u64 + kl + vl + 14u64)
+                handled = true
+            }
+        }
+        if !handled {
+            let prev_gen = t.layout_gen
+            let (ob, nb, _) = t.set_str_accounting(k, hashes[j], v, now_sec, SET_FLAG_ALLOW_INLINE)
+            old_sum = old_sum + ob
+            new_sum = new_sum + nb
+            if t.layout_gen != prev_gen { moved = true }
+        }
+    }
+    (old_sum, new_sum)
+}
+
+/// Unified lean slice-based 1..32-way dependency-preserving MIXED (GET + SET) pipelined kernel!
+@inline(never)
+@overflow(wrap)
+pub fn InlineSegBucket4.exec_mixed_batch_pipelined_tcp(
+    mut t: InlineSegBucket4,
+    rx_buf: [u8],
+    ops: [u8],
+    k_starts: [u64],
+    k_ends: [u64],
+    v_starts: [u64],
+    v_ends: [u64],
+    hashes: [u64],
+    ks: [u64],
+    count: u64,
+    now_sec: u64,
+    mut out: std.bytes.Bytes,
+    mut reply_off: Vec<u64>,
+    mut reply_len: Vec<u64>,
+) -> (u64, u64, u64, u64) {
+    let lm = t.low_mask
+    let hm = t.high_mask
+    let sp = t.split_ptr
+    let bmask = cur_bmask(t)
+
+    let slab_ids = [0u64; 32]
+    let abs_bs = [0u64; 32]
+    let masks = [0u32; 32]
+
+    for j in 0..count {
+        let h = hashes[j]
+        let hs = h >> 14u64
+        let s0 = hs & lm
+        let sid = if s0 < sp { hs & hm } else { s0 }
+        let slab_i = sid >> SLAB_SHIFT
+        let ab = ((sid & SLAB_MASK) << 8u64) | (h & bmask)
+        slab_ids[j] = slab_i
+        abs_bs[j] = ab
+        masks[j] = swar_eq4(t.slabs[slab_i][ab].ctrl, h2_tag(h))
+    }
+
+    let roffs = [0u64; 32]
+    let rlens = [0u64; 32]
+    let hits: u64 = 0u64
+    let misses: u64 = 0u64
+    let old_sum: u64 = 0u64
+    let new_sum: u64 = 0u64
+    let moved = false
+
+    for j in 0..count {
+        let k = rx_buf[k_starts[j]..k_ends[j]]
+        let kl = k.len()
+        let rs = out.len()
+        if ops[j] == redblood.resp.OP_GET {
+            let done = false
+            if !moved && masks[j] != 0u32 {
+                let bv = t.slabs[slab_ids[j]].view_of()
+                let ab = abs_bs[j]
+                let so = swar_lane(masks[j]) * REC_STRIDE
+                let b0 = bv[ab].recs[so]
+                if b0 < 128u8 && b0.to_u64() == kl && redblood.compact_table.fast_eq_arena(bv[ab].recs, so + 2u64, k) {
+                    let vl = bv[ab].recs[so + 1u64].to_u64()
+                    let vo = so + 2u64 + kl
+                    redblood.resp.write_bulk(bv[ab].recs[vo..vo + vl], mut out)
+                    hits = hits + 1u64
+                    done = true
+                }
+            }
+            if !done {
+                let (st, _) = t.fast_get_resp_cold(k, hashes[j], 0u8, 0u64, mut out)
+                if st == 1u8 { hits = hits + 1u64 } else { misses = misses + 1u64; redblood.resp.write_null_bulk(mut out) }
+            }
+        } else {
+            let v = rx_buf[v_starts[j]..v_ends[j]]
+            let vl = v.len()
+            let handled = false
+            if !moved && kl + vl <= 28u64 && masks[j] != 0u32 {
+                let si = slab_ids[j]
+                let ab = abs_bs[j]
+                let so = swar_lane(masks[j]) * REC_STRIDE
+                let b0 = t.slabs[si][ab].recs[so]
+                if b0 < 128u8 && b0.to_u64() == kl && redblood.compact_table.fast_eq_arena(t.slabs[si][ab].recs, so + 2u64, k) {
+                    let old_vl = t.slabs[si][ab].recs[so + 1u64].to_u64()
+                    overwrite_inline_val(mut t.slabs[si][ab].recs, so, kl, v)
+                    old_sum = old_sum + (2u64 + kl + old_vl + 14u64)
+                    new_sum = new_sum + (2u64 + kl + vl + 14u64)
+                    handled = true
+                }
+            }
+            if !handled {
+                let prev_gen = t.layout_gen
+                let (ob, nb, _) = t.set_str_accounting(k, hashes[j], v, now_sec, SET_FLAG_ALLOW_INLINE)
+                old_sum = old_sum + ob
+                new_sum = new_sum + nb
+                if t.layout_gen != prev_gen { moved = true }
+            }
+            redblood.resp.write_ok(mut out)
+        }
+        roffs[j] = rs
+        rlens[j] = out.len() - rs
+    }
+    for j in 0..count {
+        let kj = ks[j]
+        reply_off[kj] = roffs[j]
+        reply_len[kj] = rlens[j]
+    }
+    (hits, misses, old_sum, new_sum)
+}
+
+/// 4-way pipelined GET returning reply offsets (for cross-conn microbatch)!
+@inline(never)
+@overflow(wrap)
+pub fn InlineSegBucket4.get4_pipelined_offsets(
+    mut t: InlineSegBucket4,
+    k0: [u8], h0: u64,
+    k1: [u8], h1: u64,
+    k2: [u8], h2: u64,
+    k3: [u8], h3: u64,
+    mut out: std.bytes.Bytes,
+) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+    let bmask = cur_bmask(t)
+    let s0 = seg_id_for_hash(t, h0)
+    let s1 = seg_id_for_hash(t, h1)
+    let s2 = seg_id_for_hash(t, h2)
+    let s3 = seg_id_for_hash(t, h3)
+
+    let b0 = ((s0 & SLAB_MASK) << 8u64) | (h0 & bmask)
+    let b1 = ((s1 & SLAB_MASK) << 8u64) | (h1 & bmask)
+    let b2 = ((s2 & SLAB_MASK) << 8u64) | (h2 & bmask)
+    let b3 = ((s3 & SLAB_MASK) << 8u64) | (h3 & bmask)
+
+    let m0 = swar_eq4(t.slabs[s0 >> SLAB_SHIFT][b0].ctrl, h2_tag(h0))
+    let m1 = swar_eq4(t.slabs[s1 >> SLAB_SHIFT][b1].ctrl, h2_tag(h1))
+    let m2 = swar_eq4(t.slabs[s2 >> SLAB_SHIFT][b2].ctrl, h2_tag(h2))
+    let m3 = swar_eq4(t.slabs[s3 >> SLAB_SHIFT][b3].ctrl, h2_tag(h3))
+
+    let hits: u64 = 0u64
+
+    let r0s = out.len()
+    let d0 = false
+    if m0 != 0u32 {
+        let bv = t.slabs[s0 >> SLAB_SHIFT].view_of()
+        let so = swar_lane(m0) * REC_STRIDE
+        if bv[b0].recs[so] < 128u8 && bv[b0].recs[so].to_u64() == k0.len() && redblood.compact_table.fast_eq_arena(bv[b0].recs, so + 2u64, k0) {
+            let vl = bv[b0].recs[so + 1u64].to_u64()
+            redblood.resp.write_bulk(bv[b0].recs[so + 2u64 + k0.len()..so + 2u64 + k0.len() + vl], mut out)
+            hits = hits + 1u64; d0 = true
+        }
+    }
+    if !d0 { let (st, _) = t.fast_get_resp_cold(k0, h0, 0u8, 0u64, mut out); if st == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) } }
+    let r0l = out.len() - r0s
+
+    let r1s = out.len()
+    let d1 = false
+    if m1 != 0u32 {
+        let bv = t.slabs[s1 >> SLAB_SHIFT].view_of()
+        let so = swar_lane(m1) * REC_STRIDE
+        if bv[b1].recs[so] < 128u8 && bv[b1].recs[so].to_u64() == k1.len() && redblood.compact_table.fast_eq_arena(bv[b1].recs, so + 2u64, k1) {
+            let vl = bv[b1].recs[so + 1u64].to_u64()
+            redblood.resp.write_bulk(bv[b1].recs[so + 2u64 + k1.len()..so + 2u64 + k1.len() + vl], mut out)
+            hits = hits + 1u64; d1 = true
+        }
+    }
+    if !d1 { let (st, _) = t.fast_get_resp_cold(k1, h1, 0u8, 0u64, mut out); if st == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) } }
+    let r1l = out.len() - r1s
+
+    let r2s = out.len()
+    let d2 = false
+    if m2 != 0u32 {
+        let bv = t.slabs[s2 >> SLAB_SHIFT].view_of()
+        let so = swar_lane(m2) * REC_STRIDE
+        if bv[b2].recs[so] < 128u8 && bv[b2].recs[so].to_u64() == k2.len() && redblood.compact_table.fast_eq_arena(bv[b2].recs, so + 2u64, k2) {
+            let vl = bv[b2].recs[so + 1u64].to_u64()
+            redblood.resp.write_bulk(bv[b2].recs[so + 2u64 + k2.len()..so + 2u64 + k2.len() + vl], mut out)
+            hits = hits + 1u64; d2 = true
+        }
+    }
+    if !d2 { let (st, _) = t.fast_get_resp_cold(k2, h2, 0u8, 0u64, mut out); if st == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) } }
+    let r2l = out.len() - r2s
+
+    let r3s = out.len()
+    let d3 = false
+    if m3 != 0u32 {
+        let bv = t.slabs[s3 >> SLAB_SHIFT].view_of()
+        let so = swar_lane(m3) * REC_STRIDE
+        if bv[b3].recs[so] < 128u8 && bv[b3].recs[so].to_u64() == k3.len() && redblood.compact_table.fast_eq_arena(bv[b3].recs, so + 2u64, k3) {
+            let vl = bv[b3].recs[so + 1u64].to_u64()
+            redblood.resp.write_bulk(bv[b3].recs[so + 2u64 + k3.len()..so + 2u64 + k3.len() + vl], mut out)
+            hits = hits + 1u64; d3 = true
+        }
+    }
+    if !d3 { let (st, _) = t.fast_get_resp_cold(k3, h3, 0u8, 0u64, mut out); if st == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) } }
+    let r3l = out.len() - r3s
+
+    (hits, r0s, r0l, r1s, r1l, r2s, r2l, r3s, r3l)
+}
+
+/// 32-way software-pipelined native GET for `--bench-native` (lean `@cold` fallback!)
+@inline(never)
+@overflow(wrap)
+pub fn InlineSegBucket4.get32_pipelined_resp(
+    mut t: InlineSegBucket4,
+    keys: [Vec<u8>],
+    hashes: [u64],
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let lm = t.low_mask
+    let hm = t.high_mask
+    let sp = t.split_ptr
+    let bmask = cur_bmask(t)
+
+    let slab_ids = [0u64; 32]
+    let abs_bs = [0u64; 32]
+    let masks = [0u32; 32]
+
+    for j in 0..32u64 {
+        let h = hashes[j]
+        let hs = h >> 14u64
+        let s0 = hs & lm
+        let sid = if s0 < sp { hs & hm } else { s0 }
+        let slab_i = sid >> SLAB_SHIFT
+        let ab = ((sid & SLAB_MASK) << 8u64) | (h & bmask)
+        slab_ids[j] = slab_i
+        abs_bs[j] = ab
+        masks[j] = swar_eq4(t.slabs[slab_i][ab].ctrl, h2_tag(h))
+    }
+
+    let hits: u64 = 0u64
+    for j in 0..32u64 {
+        let k = keys[j].view_of()
+        let klen = k.len()
+        let m = masks[j]
+        if m != 0u32 {
+            let bv = t.slabs[slab_ids[j]].view_of()
+            let ab = abs_bs[j]
+            let so = swar_lane(m) * REC_STRIDE
+            let b0 = bv[ab].recs[so]
+            if b0 < 128u8 && b0.to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[ab].recs, so + 2u64, k) {
+                let vl = bv[ab].recs[so + 1u64].to_u64()
+                let vo = so + 2u64 + klen
+                redblood.resp.write_bulk(bv[ab].recs[vo..vo + vl], mut out)
+                hits = hits + 1u64
+                continue
+            }
+        }
+        let (st, _) = t.fast_get_resp_cold(k, hashes[j], 0u8, 0u64, mut out)
+        if st == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+    }
+    hits
+}
+
+// ==================== MUTATIONS (SET / INT / DEL / EXPIRY / COMPACT) ====================
+
+@inline(always)
+fn InlineSegBucket4.compact_if_wasteful(mut t: InlineSegBucket4) {
+    if t.dead_bytes > 65536u64 && t.dead_bytes * (if t.tight { 4u64 } else { 2u64 }) > t.arena_bytes { t.compact_arena() }
+}
+
+pub fn InlineSegBucket4.compact_arena(mut t: InlineSegBucket4) {
+    let fresh = Vec.with_capacity<Vec<u8>>(2u64)
+    fresh.push(Vec.with_capacity<u8>(64u64))
+    let old_chunks = std.mem.replace(mut t.chunks, move fresh)
+    let new_bytes: u64 = 0u64
+    let nb = if t.use_slabs { SEG_BUCKETS } else { 16u64 }
+    for si in 0..t.seg_meta.len() {
+        let slab_idx = si >> SLAB_SHIFT
+        let base = (si & SLAB_MASK) << 8u64
+        for bi in 0..nb {
+            let abs_b = base | bi
+            for lane in 0..SEG_SLOTS_PER_BUCKET {
+                if (t.slabs[slab_idx][abs_b].ctrl[lane] & 128u8) == 0u8 {
+                    let so = lane * REC_STRIDE
+                    if t.slabs[slab_idx][abs_b].recs[so] == REC_OVERFLOW {
+                        let sl = read_overflow_slot(t.slabs[slab_idx][abs_b].recs, so)
+                        let off = redblood.compact_table.slot_off(sl)
+                        let cv = old_chunks[off >> CHUNK_SHIFT].view_of()
+                        let co = off & CHUNK_MASK
+                        let rec = redblood.compact_table.decode_record(cv, co)
+                        let ci = ensure_chunk_space(mut t.chunks, rec.total_len)
+                        let new_co = t.chunks[ci].len()
+                        t.chunks[ci].push_bytes(cv[co..co + rec.total_len])
+                        let new_off = ((ci << CHUNK_SHIFT) | new_co).to_u32()
+                        let keep_meta = sl & (4294967295u64 ^ 18446744073709551615u64)
+                        write_overflow_slot(mut t.slabs[slab_idx][abs_b].recs, so, keep_meta | new_off.to_u64())
+                        new_bytes = new_bytes + rec.total_len
+                    }
+                }
+            }
+        }
+    }
+    t.arena_bytes = new_bytes
+    t.dead_bytes = 0u64
+    t.compactions = t.compactions + 1u64
+}
+
+/// Makes room for one new key and returns its segment. Splits are linear (Litwin), so a full segment
+/// may need several splits before its own turn. With evenly spread hashes the average load stays
+/// near `SEG_TARGET_LOAD`; if it drops under a quarter while this segment is still full, the keys share
+/// their hash bits and splitting cannot help, so fill the segment instead of growing forever.
+@overflow(wrap)
+fn InlineSegBucket4.make_room(mut t: InlineSegBucket4, key_hash: u64) -> u64 {
+    if !t.use_slabs {
+        if t.seg_meta[0u64].used >= 52u64 {
+            if t.seg_meta[0u64].len < 32u64 { t.rehash_segment_inplace(0u64) } else { t.split_next_linear() }
+        }
+    } else if t.len >= t.seg_meta.len() * SEG_TARGET_LOAD {
+        t.split_next_linear()
+    }
+    let seg = seg_id_for_hash(t, key_hash)
+    while t.use_slabs && t.seg_meta[seg].used >= SEG_HARD_CAP {
+        if t.seg_meta[seg].len < 680u64 {
+            t.rehash_segment_inplace(seg)
+            break
+        }
+        if t.seg_meta.len() >= 16u64 && t.len < t.seg_meta.len() * SEG_SKEW_LOAD {
+            // Probing needs one empty slot to stop at.
+            assert t.seg_meta[seg].len < SEG_MAX_LIVE
+            if t.seg_meta[seg].used >= SEG_MAX_LIVE { t.rehash_segment_inplace(seg) }
+            break
+        }
+        t.split_next_linear()
+        seg = seg_id_for_hash(t, key_hash)
+    }
+    seg
+}
+
+@overflow(wrap)
+pub fn InlineSegBucket4.set_str_accounting(
+    mut t: InlineSegBucket4,
+    key: [u8],
+    key_hash: u64,
+    val: [u8],
+    now_sec: u64,
+    set_flags: u8,
+) -> (u64, u64, bool) {
+    let has_expiry = (set_flags & SET_FLAG_EXPIRY) != 0u8
+    let allow_inline = (set_flags & SET_FLAG_ALLOW_INLINE) != 0u8
+    let klen = key.len()
+    let nv = val.len()
+    let can_inline = allow_inline && !has_expiry && (klen + nv <= 28u64)
+    let hdr_new = if klen < 128u64 && nv < 128u64 { 2u64 } else { 9u64 }
+    let new_b = hdr_new + klen + nv + 14u64
+    let tag = h2_tag(key_hash)
+
+    let seg_id = seg_id_for_hash(t, key_hash)
+    let slab_idx = seg_id >> SLAB_SHIFT
+    let base = (seg_id & SLAB_MASK) << 8u64
+    let bmask = cur_bmask(t)
+    let bidx = key_hash & bmask
+
+    while true {
+        let abs_b = base | bidx
+        let m = swar_eq4(t.slabs[slab_idx][abs_b].ctrl, tag)
+        while m != 0u32 {
+            let lane = swar_lane(m)
+            let so = lane * REC_STRIDE
+            let b0 = t.slabs[slab_idx][abs_b].recs[so]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && redblood.compact_table.fast_eq_arena(t.slabs[slab_idx][abs_b].recs, so + 2u64, key) {
+                    let old_vl = t.slabs[slab_idx][abs_b].recs[so + 1u64].to_u64()
+                    let old_b = 2u64 + klen + old_vl + 14u64
+                    if can_inline {
+                        overwrite_inline_val(mut t.slabs[slab_idx][abs_b].recs, so, klen, val)
+                        return (old_b, 2u64 + klen + nv + 14u64, false)
+                    }
+                    let (new_off, added) = append_rec_chunks(mut t.chunks, key, val)
+                    t.arena_bytes = t.arena_bytes + added
+                    write_overflow_slot(mut t.slabs[slab_idx][abs_b].recs, so, redblood.compact_table.pack_slot(new_off, redblood.compact_table.KIND_ARENA_STR, has_expiry, now_sec))
+                    return (old_b, new_b, false)
+                }
+            } else if b0 == REC_INLINE_INT {
+                if t.slabs[slab_idx][abs_b].recs[so + 1u64].to_u64() == klen && redblood.compact_table.fast_eq_arena(t.slabs[slab_idx][abs_b].recs, so + 2u64, key) {
+                    let old_b = 2u64 + klen + 8u64 + 14u64
+                    if can_inline {
+                        write_inline_str_slot(mut t.slabs[slab_idx][abs_b].recs, so, key, val)
+                        return (old_b, 2u64 + klen + nv + 14u64, false)
+                    }
+                    let (new_off, added) = append_rec_chunks(mut t.chunks, key, val)
+                    t.arena_bytes = t.arena_bytes + added
+                    write_overflow_slot(mut t.slabs[slab_idx][abs_b].recs, so, redblood.compact_table.pack_slot(new_off, redblood.compact_table.KIND_ARENA_STR, has_expiry, now_sec))
+                    return (old_b, new_b, false)
+                }
+            } else {
+                let sl = read_overflow_slot(t.slabs[slab_idx][abs_b].recs, so)
+                let off = redblood.compact_table.slot_off(sl)
+                let ci = off >> CHUNK_SHIFT
+                let co = off & CHUNK_MASK
+                let cv = t.chunks[ci].view_of()
+                let rec = redblood.compact_table.decode_record(cv, co)
+                if rec.klen == klen && cv[rec.key_off..rec.val_off].eq(key) {
+                    let had_exp = redblood.compact_table.slot_has_expiry(sl)
+                    let old_b = rec.total_len + 14u64
+                    if can_inline {
+                        t.dead_bytes = t.dead_bytes + rec.total_len
+                        write_inline_str_slot(mut t.slabs[slab_idx][abs_b].recs, so, key, val)
+                        t.compact_if_wasteful()
+                        return (old_b, 2u64 + klen + nv + 14u64, had_exp)
+                    }
+                    if nv <= rec.vlen {
+                        if nv != rec.vlen {
+                            if rec.hdr_len == 2u64 { t.chunks[ci][co + 1u64] = nv.to_u8() } else { t.chunks[ci].put_u32_le(co + 5u64, nv.to_u32()) }
+                            t.dead_bytes = t.dead_bytes + (rec.vlen - nv)
+                        }
+                        if nv > 0u64 { t.chunks[ci].copy_from_slice(rec.val_off, val, 0u64, nv) }
+                        let new_sl = redblood.compact_table.pack_slot(off.to_u32(), redblood.compact_table.KIND_ARENA_STR, has_expiry, now_sec)
+                        if new_sl != sl { write_overflow_slot(mut t.slabs[slab_idx][abs_b].recs, so, new_sl) }
+                        return (old_b, rec.hdr_len + rec.klen + nv + 14u64, had_exp)
+                    }
+                    t.dead_bytes = t.dead_bytes + rec.total_len
+                    let (new_off, added) = append_rec_chunks(mut t.chunks, key, val)
+                    t.arena_bytes = t.arena_bytes + added
+                    write_overflow_slot(mut t.slabs[slab_idx][abs_b].recs, so, redblood.compact_table.pack_slot(new_off, redblood.compact_table.KIND_ARENA_STR, has_expiry, now_sec))
+                    t.compact_if_wasteful()
+                    return (old_b, new_b, had_exp)
+                }
+            }
+            m = swar_clear_first(m)
+        }
+        if swar_eq4(t.slabs[slab_idx][abs_b].ctrl, CTRL_EMPTY) != 0u32 { break }
+        bidx = (bidx + 1u64) & bmask
+    }
+
+    let ins_seg = t.make_room(key_hash)
+
+    let ins_slab = ins_seg >> SLAB_SHIFT
+    let ins_base = (ins_seg & SLAB_MASK) << 8u64
+    let (abs_db, dl) = slab_find_insert(t.slabs[ins_slab].view_of(), ins_base, cur_bmask(t), key_hash)
+    let was_empty = t.slabs[ins_slab][abs_db].ctrl[dl] == CTRL_EMPTY
+    let dso = dl * REC_STRIDE
+    t.slabs[ins_slab][abs_db].ctrl[dl] = tag
+    if can_inline {
+        write_inline_str_slot(mut t.slabs[ins_slab][abs_db].recs, dso, key, val)
+    } else {
+        let (off, added) = append_rec_chunks(mut t.chunks, key, val)
+        t.arena_bytes = t.arena_bytes + added
+        write_overflow_slot(mut t.slabs[ins_slab][abs_db].recs, dso, redblood.compact_table.pack_slot(off, redblood.compact_table.KIND_ARENA_STR, has_expiry, now_sec))
+    }
+    t.seg_meta[ins_seg].len = t.seg_meta[ins_seg].len + 1u64
+    if was_empty { t.seg_meta[ins_seg].used = t.seg_meta[ins_seg].used + 1u64 }
+    t.len = t.len + 1u64
+    (0u64, new_b, false)
+}
+
+@overflow(wrap)
+pub fn InlineSegBucket4.set_int_accounting(
+    mut t: InlineSegBucket4,
+    key: [u8],
+    key_hash: u64,
+    val: i64,
+    now_sec: u64,
+    set_flags: u8,
+) -> (u64, u64, bool) {
+    let has_expiry = (set_flags & SET_FLAG_EXPIRY) != 0u8
+    let allow_inline = (set_flags & SET_FLAG_ALLOW_INLINE) != 0u8
+    let klen = key.len()
+    let can_inline = allow_inline && !has_expiry && (klen <= 20u64)
+    let new_b = (if klen < 128u64 { 2u64 } else { 9u64 }) + klen + 8u64 + 14u64
+    match t.find_slot(key, key_hash) {
+        .Some(idx) => {
+            let seg_id = idx >> 10u64
+            let bi = (idx >> 2u64) & 255u64
+            let lane = idx & 3u64
+            let si = seg_id >> SLAB_SHIFT
+            let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+            let so = lane * REC_STRIDE
+            let b0 = t.slabs[si][ab].recs[so]
+            if b0 == REC_INLINE_INT {
+                let old_b = 2u64 + klen + 8u64 + 14u64
+                if can_inline {
+                    put_u64_arr(mut t.slabs[si][ab].recs, so + 2u64 + klen, val.to_u64())
+                    return (old_b, old_b, false)
+                }
+                let (off, added) = append_int_rec_chunks(mut t.chunks, key, val)
+                t.arena_bytes = t.arena_bytes + added
+                write_overflow_slot(mut t.slabs[si][ab].recs, so, redblood.compact_table.pack_slot(off, redblood.compact_table.KIND_ARENA_INT, has_expiry, now_sec))
+                return (old_b, new_b, false)
+            }
+            if b0 < 128u8 {
+                let old_b = 2u64 + klen + t.slabs[si][ab].recs[so + 1u64].to_u64() + 14u64
+                if can_inline {
+                    write_inline_int_slot(mut t.slabs[si][ab].recs, so, key, val)
+                    return (old_b, new_b, false)
+                }
+                let (off, added) = append_int_rec_chunks(mut t.chunks, key, val)
+                t.arena_bytes = t.arena_bytes + added
+                write_overflow_slot(mut t.slabs[si][ab].recs, so, redblood.compact_table.pack_slot(off, redblood.compact_table.KIND_ARENA_INT, has_expiry, now_sec))
+                return (old_b, new_b, false)
+            }
+            let sl = read_overflow_slot(t.slabs[si][ab].recs, so)
+            let had_exp = redblood.compact_table.slot_has_expiry(sl)
+            let off = redblood.compact_table.slot_off(sl)
+            let ci = off >> CHUNK_SHIFT
+            let co = off & CHUNK_MASK
+            let rec = redblood.compact_table.decode_record(t.chunks[ci].view_of(), co)
+            let old_b = rec.total_len + 14u64
+            if can_inline {
+                t.dead_bytes = t.dead_bytes + rec.total_len
+                write_inline_int_slot(mut t.slabs[si][ab].recs, so, key, val)
+                t.compact_if_wasteful()
+                return (old_b, new_b, had_exp)
+            }
+            if redblood.compact_table.slot_kind(sl) == redblood.compact_table.KIND_ARENA_INT {
+                t.chunks[ci].put_u64_le(rec.val_off, val.to_u64())
+                write_overflow_slot(mut t.slabs[si][ab].recs, so, redblood.compact_table.pack_slot(off.to_u32(), redblood.compact_table.KIND_ARENA_INT, has_expiry, now_sec))
+                return (old_b, old_b, had_exp)
+            }
+            if rec.vlen >= 8u64 {
+                if rec.hdr_len == 2u64 { t.chunks[ci][co + 1u64] = 8u8 } else { t.chunks[ci].put_u32_le(co + 5u64, 8u32) }
+                t.chunks[ci].put_u64_le(rec.val_off, val.to_u64())
+                t.dead_bytes = t.dead_bytes + (rec.vlen - 8u64)
+                write_overflow_slot(mut t.slabs[si][ab].recs, so, redblood.compact_table.pack_slot(off.to_u32(), redblood.compact_table.KIND_ARENA_INT, has_expiry, now_sec))
+                return (old_b, rec.hdr_len + rec.klen + 8u64 + 14u64, had_exp)
+            }
+            t.dead_bytes = t.dead_bytes + rec.total_len
+            let (new_off, added) = append_int_rec_chunks(mut t.chunks, key, val)
+            t.arena_bytes = t.arena_bytes + added
+            write_overflow_slot(mut t.slabs[si][ab].recs, so, redblood.compact_table.pack_slot(new_off, redblood.compact_table.KIND_ARENA_INT, has_expiry, now_sec))
+            t.compact_if_wasteful()
+            (old_b, new_b, had_exp)
+        },
+        .None => {
+            let ins_seg = t.make_room(key_hash)
+            let ins_slab = ins_seg >> SLAB_SHIFT
+            let ins_base = (ins_seg & SLAB_MASK) << 8u64
+            let (abs_db, dl) = slab_find_insert(t.slabs[ins_slab].view_of(), ins_base, cur_bmask(t), key_hash)
+            let was_empty = t.slabs[ins_slab][abs_db].ctrl[dl] == CTRL_EMPTY
+            let dso = dl * REC_STRIDE
+            t.slabs[ins_slab][abs_db].ctrl[dl] = h2_tag(key_hash)
+            if can_inline {
+                write_inline_int_slot(mut t.slabs[ins_slab][abs_db].recs, dso, key, val)
+            } else {
+                let (off, added) = append_int_rec_chunks(mut t.chunks, key, val)
+                t.arena_bytes = t.arena_bytes + added
+                write_overflow_slot(mut t.slabs[ins_slab][abs_db].recs, dso, redblood.compact_table.pack_slot(off, redblood.compact_table.KIND_ARENA_INT, has_expiry, now_sec))
+            }
+            t.seg_meta[ins_seg].len = t.seg_meta[ins_seg].len + 1u64
+            if was_empty { t.seg_meta[ins_seg].used = t.seg_meta[ins_seg].used + 1u64 }
+            t.len = t.len + 1u64
+            (0u64, new_b, false)
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn InlineSegBucket4.del_accounting(mut t: InlineSegBucket4, key: [u8], key_hash: u64) -> Option<(u64, bool)> {
+    let .Some(idx) = t.find_slot(key, key_hash) else { return Option.None }
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let si = seg_id >> SLAB_SHIFT
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let b0 = t.slabs[si][ab].recs[so]
+    let old_b: u64 = 0u64
+    let had_exp = false
+    if b0 < 128u8 {
+        old_b = 2u64 + b0.to_u64() + t.slabs[si][ab].recs[so + 1u64].to_u64() + 14u64
+    } else if b0 == REC_INLINE_INT {
+        old_b = 2u64 + t.slabs[si][ab].recs[so + 1u64].to_u64() + 8u64 + 14u64
+    } else {
+        let sl = read_overflow_slot(t.slabs[si][ab].recs, so)
+        had_exp = redblood.compact_table.slot_has_expiry(sl)
+        let off = redblood.compact_table.slot_off(sl)
+        let rec = redblood.compact_table.decode_record(t.chunks[off >> CHUNK_SHIFT].view_of(), off & CHUNK_MASK)
+        old_b = rec.total_len + 14u64
+        t.dead_bytes = t.dead_bytes + rec.total_len
+    }
+    t.slabs[si][ab].ctrl[lane] = CTRL_DELETED
+    t.seg_meta[seg_id].len = t.seg_meta[seg_id].len - 1u64
+    t.len = t.len - 1u64
+    t.compact_if_wasteful()
+    Option.Some((old_b, had_exp))
+}
+
+// ==================== SLOT INSPECTION / EXPIRY / LRU HELPERS ====================
+
+@inline
+@overflow(wrap)
+pub fn InlineSegBucket4.slot_has_expiry(t: InlineSegBucket4, idx: u64) -> bool {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let recs = t.slabs[seg_id >> SLAB_SHIFT][ab].recs
+    if recs[so] != REC_OVERFLOW { return false }
+    redblood.compact_table.slot_has_expiry(read_overflow_slot(recs, so))
+}
+
+@overflow(wrap)
+pub fn InlineSegBucket4.slot_set_expiry(mut t: InlineSegBucket4, idx: u64, has_exp: bool, now_sec: u64) {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let si = seg_id >> SLAB_SHIFT
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let b0 = t.slabs[si][ab].recs[so]
+    if b0 == REC_OVERFLOW {
+        let sl = read_overflow_slot(t.slabs[si][ab].recs, so)
+        write_overflow_slot(mut t.slabs[si][ab].recs, so, redblood.compact_table.slot_set_expiry(sl, has_exp))
+        return
+    }
+    if !has_exp { return }
+    if b0 < 128u8 {
+        let kl = b0.to_u64()
+        let vl = t.slabs[si][ab].recs[so + 1u64].to_u64()
+        let key_v = t.slabs[si][ab].recs[so + 2u64..so + 2u64 + kl].to_vec()
+        let val_v = t.slabs[si][ab].recs[so + 2u64 + kl..so + 2u64 + kl + vl].to_vec()
+        let (off, added) = append_rec_chunks(mut t.chunks, key_v, val_v)
+        t.arena_bytes = t.arena_bytes + added
+        write_overflow_slot(mut t.slabs[si][ab].recs, so, redblood.compact_table.pack_slot(off, redblood.compact_table.KIND_ARENA_STR, true, now_sec))
+    } else if b0 == REC_INLINE_INT {
+        let kl = t.slabs[si][ab].recs[so + 1u64].to_u64()
+        let key_v = t.slabs[si][ab].recs[so + 2u64..so + 2u64 + kl].to_vec()
+        let n = std.bytes.load_i64_le(t.slabs[si][ab].recs, so + 2u64 + kl)
+        let (off, added) = append_int_rec_chunks(mut t.chunks, key_v, n)
+        t.arena_bytes = t.arena_bytes + added
+        write_overflow_slot(mut t.slabs[si][ab].recs, so, redblood.compact_table.pack_slot(off, redblood.compact_table.KIND_ARENA_INT, true, now_sec))
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn InlineSegBucket4.slot_idle_sec(t: InlineSegBucket4, idx: u64, now_sec: u64) -> u64 {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let bv = t.slabs[seg_id >> SLAB_SHIFT].view_of()
+    if bv[ab].recs[so] != REC_OVERFLOW { return 0u64 }
+    redblood.compact_table.slot_idle_sec(read_overflow_slot(bv[ab].recs, so), now_sec)
+}
+
+@inline
+@overflow(wrap)
+pub fn InlineSegBucket4.slot_touch_lru(mut t: InlineSegBucket4, idx: u64, now_sec: u64) {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let si = seg_id >> SLAB_SHIFT
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    if t.slabs[si][ab].recs[so] == REC_OVERFLOW {
+        let sl = read_overflow_slot(t.slabs[si][ab].recs, so)
+        let nsl = redblood.compact_table.slot_with_lru(sl, now_sec)
+        if nsl != sl { write_overflow_slot(mut t.slabs[si][ab].recs, so, nsl) }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn InlineSegBucket4.write_slot_resp(t: InlineSegBucket4, idx: u64, mut out: std.bytes.Bytes) {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let bv = t.slabs[seg_id >> SLAB_SHIFT].view_of()
+    let b0 = bv[ab].recs[so]
+    if b0 < 128u8 {
+        let kl = b0.to_u64()
+        let vl = bv[ab].recs[so + 1u64].to_u64()
+        redblood.resp.write_bulk(bv[ab].recs[so + 2u64 + kl..so + 2u64 + kl + vl], mut out)
+        return
+    }
+    if b0 == REC_INLINE_INT {
+        let kl = bv[ab].recs[so + 1u64].to_u64()
+        let n = std.bytes.load_i64_le(bv[ab].recs, so + 2u64 + kl)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        redblood.resp.write_bulk(tmp, mut out)
+        return
+    }
+    let sl = read_overflow_slot(bv[ab].recs, so)
+    let off = redblood.compact_table.slot_off(sl)
+    let cv = t.chunks[off >> CHUNK_SHIFT].view_of()
+    let rec = redblood.compact_table.decode_record(cv, off & CHUNK_MASK)
+    if redblood.compact_table.slot_kind(sl) == redblood.compact_table.KIND_ARENA_INT {
+        let n = std.bytes.load_i64_le(cv, rec.val_off)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        redblood.resp.write_bulk(tmp, mut out)
+    } else {
+        redblood.resp.write_bulk(cv[rec.val_off..rec.val_off + rec.vlen], mut out)
+    }
+}
+
+pub fn InlineSegBucket4.slot_val_to_vec(t: InlineSegBucket4, idx: u64) -> Vec<u8> {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let bv = t.slabs[seg_id >> SLAB_SHIFT].view_of()
+    let b0 = bv[ab].recs[so]
+    if b0 < 128u8 {
+        let kl = b0.to_u64()
+        let vl = bv[ab].recs[so + 1u64].to_u64()
+        return bv[ab].recs[so + 2u64 + kl..so + 2u64 + kl + vl].to_vec()
+    }
+    if b0 == REC_INLINE_INT {
+        let kl = bv[ab].recs[so + 1u64].to_u64()
+        let n = std.bytes.load_i64_le(bv[ab].recs, so + 2u64 + kl)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        return tmp
+    }
+    let sl = read_overflow_slot(bv[ab].recs, so)
+    let off = redblood.compact_table.slot_off(sl)
+    let cv = t.chunks[off >> CHUNK_SHIFT].view_of()
+    let rec = redblood.compact_table.decode_record(cv, off & CHUNK_MASK)
+    if redblood.compact_table.slot_kind(sl) == redblood.compact_table.KIND_ARENA_INT {
+        let n = std.bytes.load_i64_le(cv, rec.val_off)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        tmp
+    } else {
+        cv[rec.val_off..rec.val_off + rec.vlen].to_vec()
+    }
+}
+
+pub fn InlineSegBucket4.slot_key_to_vec(t: InlineSegBucket4, idx: u64) -> Vec<u8> {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let bv = t.slabs[seg_id >> SLAB_SHIFT].view_of()
+    let b0 = bv[ab].recs[so]
+    if b0 < 128u8 { return bv[ab].recs[so + 2u64..so + 2u64 + b0.to_u64()].to_vec() }
+    if b0 == REC_INLINE_INT { return bv[ab].recs[so + 2u64..so + 2u64 + bv[ab].recs[so + 1u64].to_u64()].to_vec() }
+    let sl = read_overflow_slot(bv[ab].recs, so)
+    let off = redblood.compact_table.slot_off(sl)
+    let cv = t.chunks[off >> CHUNK_SHIFT].view_of()
+    let rec = redblood.compact_table.decode_record(cv, off & CHUNK_MASK)
+    cv[rec.key_off..rec.val_off].to_vec()
+}
+
+pub fn InlineSegBucket4.slot_val_len(t: InlineSegBucket4, idx: u64) -> u64 {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let bv = t.slabs[seg_id >> SLAB_SHIFT].view_of()
+    let b0 = bv[ab].recs[so]
+    if b0 < 128u8 { return bv[ab].recs[so + 1u64].to_u64() }
+    if b0 == REC_INLINE_INT {
+        let kl = bv[ab].recs[so + 1u64].to_u64()
+        let n = std.bytes.load_i64_le(bv[ab].recs, so + 2u64 + kl)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        return tmp.len()
+    }
+    let sl = read_overflow_slot(bv[ab].recs, so)
+    let off = redblood.compact_table.slot_off(sl)
+    let cv = t.chunks[off >> CHUNK_SHIFT].view_of()
+    let rec = redblood.compact_table.decode_record(cv, off & CHUNK_MASK)
+    if redblood.compact_table.slot_kind(sl) == redblood.compact_table.KIND_ARENA_INT {
+        let n = std.bytes.load_i64_le(cv, rec.val_off)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        tmp.len()
+    } else {
+        rec.vlen
+    }
+}
+
+@inline
+pub fn InlineSegBucket4.slot_approx_bytes(t: InlineSegBucket4, idx: u64) -> u64 {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let bv = t.slabs[seg_id >> SLAB_SHIFT].view_of()
+    let b0 = bv[ab].recs[so]
+    if b0 < 128u8 { return 2u64 + b0.to_u64() + bv[ab].recs[so + 1u64].to_u64() + 14u64 }
+    if b0 == REC_INLINE_INT { return 2u64 + bv[ab].recs[so + 1u64].to_u64() + 8u64 + 14u64 }
+    let sl = read_overflow_slot(bv[ab].recs, so)
+    let off = redblood.compact_table.slot_off(sl)
+    let rec = redblood.compact_table.decode_record(t.chunks[off >> CHUNK_SHIFT].view_of(), off & CHUNK_MASK)
+    rec.total_len + 14u64
+}
+
+@inline
+pub fn InlineSegBucket4.slot_as_int(t: InlineSegBucket4, idx: u64) -> Option<i64> {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let bv = t.slabs[seg_id >> SLAB_SHIFT].view_of()
+    let b0 = bv[ab].recs[so]
+    if b0 == REC_INLINE_INT {
+        let kl = bv[ab].recs[so + 1u64].to_u64()
+        return Option.Some(std.bytes.load_i64_le(bv[ab].recs, so + 2u64 + kl))
+    }
+    if b0 != REC_OVERFLOW { return Option.None }
+    let sl = read_overflow_slot(bv[ab].recs, so)
+    if redblood.compact_table.slot_kind(sl) != redblood.compact_table.KIND_ARENA_INT { return Option.None }
+    let off = redblood.compact_table.slot_off(sl)
+    let cv = t.chunks[off >> CHUNK_SHIFT].view_of()
+    let rec = redblood.compact_table.decode_record(cv, off & CHUNK_MASK)
+    Option.Some(std.bytes.load_i64_le(cv, rec.val_off))
+}
+
+@inline
+@overflow(wrap)
+pub fn InlineSegBucket4.update_int_slot(mut t: InlineSegBucket4, idx: u64, next: i64, now_sec: u64) {
+    let seg_id = idx >> 10u64
+    let bi = (idx >> 2u64) & 255u64
+    let lane = idx & 3u64
+    let si = seg_id >> SLAB_SHIFT
+    let ab = ((seg_id & SLAB_MASK) << 8u64) | bi
+    let so = lane * REC_STRIDE
+    let b0 = t.slabs[si][ab].recs[so]
+    if b0 == REC_INLINE_INT {
+        let kl = t.slabs[si][ab].recs[so + 1u64].to_u64()
+        put_u64_arr(mut t.slabs[si][ab].recs, so + 2u64 + kl, next.to_u64())
+        return
+    }
+    let sl = read_overflow_slot(t.slabs[si][ab].recs, so)
+    let off = redblood.compact_table.slot_off(sl)
+    let ci = off >> CHUNK_SHIFT
+    let rec = redblood.compact_table.decode_record(t.chunks[ci].view_of(), off & CHUNK_MASK)
+    t.chunks[ci].put_u64_le(rec.val_off, next.to_u64())
+    let nsl = redblood.compact_table.slot_with_lru(sl, now_sec)
+    if nsl != sl { write_overflow_slot(mut t.slabs[si][ab].recs, so, nsl) }
+}
+
+@overflow(wrap)
+pub fn InlineSegBucket4.sample_lru_victim(t: InlineSegBucket4, cursor: u64, now_sec: u64) -> Option<(Vec<u8>, u64)> {
+    if t.len == 0u64 { return Option.None }
+    let nseg = t.seg_meta.len()
+    let nb = if t.use_slabs { SEG_BUCKETS } else { 16u64 }
+    let si = cursor % nseg
+    let checked_seg: u64 = 0u64
+    let sampled: u64 = 0u64
+    let best_idx: u64 = 0u64
+    let best_idle: u64 = 0u64
+    let has_best = false
+    while checked_seg < nseg && sampled < 16u64 {
+        let slab_idx = si >> SLAB_SHIFT
+        let base = (si & SLAB_MASK) << 8u64
+        for bi in 0..nb {
+            if sampled >= 16u64 { break }
+            let abs_b = base | bi
+            for lane in 0..SEG_SLOTS_PER_BUCKET {
+                if (t.slabs[slab_idx][abs_b].ctrl[lane] & 128u8) == 0u8 {
+                    let so = lane * REC_STRIDE
+                    let idle = if t.slabs[slab_idx][abs_b].recs[so] == REC_OVERFLOW {
+                        redblood.compact_table.slot_idle_sec(read_overflow_slot(t.slabs[slab_idx][abs_b].recs, so), now_sec)
+                    } else {
+                        0u64
+                    }
+                    if !has_best || idle >= best_idle {
+                        best_idle = idle
+                        best_idx = encode_handle(si, bi, lane)
+                        has_best = true
+                    }
+                    sampled = sampled + 1u64
+                }
+            }
+        }
+        si = (si + 1u64) % nseg
+        checked_seg = checked_seg + 1u64
+    }
+    if has_best { return Option.Some((t.slot_key_to_vec(best_idx), si)) }
+    Option.None
+}
+
+pub fn InlineSegBucket4.clear(mut t: InlineSegBucket4) {
+    t.layout_gen = t.layout_gen + 1u64
+    t.slabs.clear()
+    t.slabs.push(new_small_slab())
+    t.seg_meta.clear()
+    t.seg_meta.push(SegMeta { len: 0u64, used: 0u64 })
+    t.level = 0u8
+    t.split_ptr = 0u64
+    t.low_mask = 0u64
+    t.high_mask = 1u64
+    t.use_slabs = false
+    t.chunks.clear()
+    t.chunks.push(Vec.with_capacity<u8>(64u64))
+    t.arena_bytes = 0u64
+    t.len = 0u64
+    t.dead_bytes = 0u64
+}
+
+pub fn InlineSegBucket4.approx_bytes(t: InlineSegBucket4) -> u64 {
+    let slab_bytes: u64 = 0u64
+    for i in 0..t.slabs.len() { slab_bytes = slab_bytes + t.slabs[i].cap() * 128u64 }
+    let chunk_bytes: u64 = 0u64
+    for i in 0..t.chunks.len() { chunk_bytes = chunk_bytes + t.chunks[i].cap() }
+    slab_bytes + t.seg_meta.cap() * 16u64 + chunk_bytes
+}

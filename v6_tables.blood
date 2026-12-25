@@ -1,0 +1,1003 @@
+namespace redblood.v6_tables
+
+// ============================================================================
+// REDBLOOD V6 — COMPETING STORAGE ARCHITECTURE SHOOTOUT
+// Evaluates 5 architectures head-to-head on 10,000,000 distinct keys (26B payload):
+//   [0] SegmentedBucket14 (v5.1 baseline, pipe16)
+//   [A] Bucket14Turbo (32-way MLP pipe32 + inlined write_bulk)
+//   [B1] InlineCacheBucket4 (@align(128), 128B EXACT single cache line, 4x30B inline recs, ~10.6 B/k ovh)
+//   [B2] InlineCacheBucket8 (@align(128), 256B = 2 cache lines, 8x30B inline recs, NEON 8-way, ~9.6 B/k ovh)
+//   [C] TwoLevelFPTable (compact 16-bit fp + 32-bit offset table + chunked arena)
+//   [D] AdaptiveHotCold (SegmentedBucket14 + direct-mapped 4096-slot L2 hot inline cache, Uniform + Zipf)
+// ============================================================================
+
+const CTRL_EMPTY: u8 = 128u8
+const CTRL_DELETED: u8 = 254u8
+const CTRL_SENTINEL: u8 = 255u8
+const REC_STRIDE: u64 = 30u64
+
+@inline(always)
+@overflow(wrap)
+fn h2_tag(h: u64) -> u8 {
+    ((h >> 57u64) & 127u64).to_u8()
+}
+
+// ============================================================================
+// ARCHITECTURE B1: InlineCacheBucket4 (128B EXACT = 1 Apple Silicon Cache Line!)
+// ============================================================================
+@align(128)
+struct InlineBucket4 {
+    ctrl: [u8; 8],    // [0..4] = tags, [4..8] = sentinel/meta
+    recs: [u8; 120],  // 4 slots x 30B: [klen, vlen, key..., val...]
+}
+
+fn InlineBucket4.empty() -> InlineBucket4 {
+    InlineBucket4 {
+        ctrl: [CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_SENTINEL, CTRL_SENTINEL, CTRL_SENTINEL, CTRL_SENTINEL],
+        recs: [0u8; 120],
+    }
+}
+
+pub struct InlineTable4 {
+    buckets: Vec<InlineBucket4>,
+    mask: u64,
+    pub len: u64,
+}
+
+pub fn InlineTable4.with_capacity(min_keys: u64) -> InlineTable4 {
+    // Target ~80% load => buckets = next_pow2(min_keys / 3.2)
+    let want = (min_keys * 10u64) / 31u64 + 16u64
+    let nb: u64 = 16u64
+    while nb < want { nb = nb << 1u64 }
+    let buckets = Vec.with_capacity<InlineBucket4>(nb)
+    for _ in 0..nb { buckets.push(InlineBucket4.empty()) }
+    InlineTable4 { buckets: move buckets, mask: nb - 1u64, len: 0u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn InlineTable4.insert_inline(mut t: InlineTable4, key: [u8], kh: u64, val: [u8]) -> bool {
+    let klen = key.len()
+    let vlen = val.len()
+    if klen + vlen > 28u64 { return false }
+    let tag = h2_tag(kh)
+    let mask = t.mask
+    let bidx = kh & mask
+    let step: u64 = 0u64
+    while true {
+        for lane in 0..4u64 {
+            let c = t.buckets[bidx].ctrl[lane]
+            if c == CTRL_EMPTY || c == CTRL_DELETED {
+                let so = lane * REC_STRIDE
+                t.buckets[bidx].ctrl[lane] = tag
+                t.buckets[bidx].recs[so] = klen.to_u8()
+                t.buckets[bidx].recs[so + 1u64] = vlen.to_u8()
+                for i in 0..klen { t.buckets[bidx].recs[so + 2u64 + i] = key[i] }
+                for i in 0..vlen { t.buckets[bidx].recs[so + 2u64 + klen + i] = val[i] }
+                t.len = t.len + 1u64
+                return true
+            }
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & mask
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn InlineTable4.get_resp(t: InlineTable4, key: [u8], kh: u64, mut out: std.bytes.Bytes) -> bool {
+    let tag = h2_tag(kh)
+    let klen = key.len()
+    let mask = t.mask
+    let bv = t.buckets.view_of()
+    let bidx = kh & mask
+    let step: u64 = 0u64
+    while true {
+        let c0 = bv[bidx].ctrl[0]
+        let c1 = bv[bidx].ctrl[1]
+        let c2 = bv[bidx].ctrl[2]
+        let c3 = bv[bidx].ctrl[3]
+        if c0 == tag && bv[bidx].recs[0].to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[bidx].recs, 2u64, key) {
+            let vl = bv[bidx].recs[1].to_u64()
+            redblood.resp.write_bulk(bv[bidx].recs[2u64 + klen..2u64 + klen + vl], mut out)
+            return true
+        }
+        if c1 == tag && bv[bidx].recs[30].to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[bidx].recs, 32u64, key) {
+            let vl = bv[bidx].recs[31].to_u64()
+            redblood.resp.write_bulk(bv[bidx].recs[32u64 + klen..32u64 + klen + vl], mut out)
+            return true
+        }
+        if c2 == tag && bv[bidx].recs[60].to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[bidx].recs, 62u64, key) {
+            let vl = bv[bidx].recs[61].to_u64()
+            redblood.resp.write_bulk(bv[bidx].recs[62u64 + klen..62u64 + klen + vl], mut out)
+            return true
+        }
+        if c3 == tag && bv[bidx].recs[90].to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[bidx].recs, 92u64, key) {
+            let vl = bv[bidx].recs[91].to_u64()
+            redblood.resp.write_bulk(bv[bidx].recs[92u64 + klen..92u64 + klen + vl], mut out)
+            return true
+        }
+        if c0 == CTRL_EMPTY || c1 == CTRL_EMPTY || c2 == CTRL_EMPTY || c3 == CTRL_EMPTY {
+            return false
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & mask
+    }
+    false
+}
+
+/// 32-way software-pipelined 1-DRAM-MISS lookup on InlineTable4 (128B single cache line)!
+@inline(never)
+@overflow(wrap)
+pub fn InlineTable4.get32_pipelined_resp(
+    t: InlineTable4,
+    keys: [Vec<u8>],
+    hashes: [u64],
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let bv = t.buckets.view_of()
+    let mask = t.mask
+    let bidxs = [0u64; 32]
+    let c0s = [0u8; 32]
+
+    // Stage 1: Trigger 32 independent single-cache-line DRAM loads back-to-back!
+    for j in 0..32u64 {
+        let bi = hashes[j] & mask
+        bidxs[j] = bi
+        c0s[j] = bv[bi].ctrl[0]
+    }
+
+    // Stage 2: All 32 cache lines are now hot in L1! Match tag + key + write RESP2 directly!
+    let hits: u64 = 0u64
+    for j in 0..32u64 {
+        let bi = bidxs[j]
+        let tag = h2_tag(hashes[j])
+        let k = keys[j].view_of()
+        let klen = k.len()
+        if c0s[j] == tag && bv[bi].recs[0].to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[bi].recs, 2u64, k) {
+            let vl = bv[bi].recs[1].to_u64()
+            redblood.resp.write_bulk(bv[bi].recs[2u64 + klen..2u64 + klen + vl], mut out)
+            hits = hits + 1u64
+        } else if bv[bi].ctrl[1] == tag && bv[bi].recs[30].to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[bi].recs, 32u64, k) {
+            let vl = bv[bi].recs[31].to_u64()
+            redblood.resp.write_bulk(bv[bi].recs[32u64 + klen..32u64 + klen + vl], mut out)
+            hits = hits + 1u64
+        } else if bv[bi].ctrl[2] == tag && bv[bi].recs[60].to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[bi].recs, 62u64, k) {
+            let vl = bv[bi].recs[61].to_u64()
+            redblood.resp.write_bulk(bv[bi].recs[62u64 + klen..62u64 + klen + vl], mut out)
+            hits = hits + 1u64
+        } else if bv[bi].ctrl[3] == tag && bv[bi].recs[90].to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[bi].recs, 92u64, k) {
+            let vl = bv[bi].recs[91].to_u64()
+            redblood.resp.write_bulk(bv[bi].recs[92u64 + klen..92u64 + klen + vl], mut out)
+            hits = hits + 1u64
+        } else {
+            if t.get_resp(k, hashes[j], mut out) { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+        }
+    }
+    hits
+}
+
+/// 16-way software-pipelined IN-PLACE OVERWRITE on InlineTable4 (1 DRAM RMW per SET)!
+@inline(never)
+@overflow(wrap)
+pub fn InlineTable4.set16_overwrite(
+    mut t: InlineTable4,
+    keys: [Vec<u8>],
+    hashes: [u64],
+    val: [u8],
+) -> u64 {
+    let mask = t.mask
+    let vlen = val.len()
+    let bidxs = [0u64; 16]
+    let c0s = [0u8; 16]
+    for j in 0..16u64 {
+        let bi = hashes[j] & mask
+        bidxs[j] = bi
+        c0s[j] = t.buckets[bi].ctrl[0]
+    }
+    let updated: u64 = 0u64
+    for j in 0..16u64 {
+        let bi = bidxs[j]
+        let tag = h2_tag(hashes[j])
+        let k = keys[j].view_of()
+        let klen = k.len()
+        let hit_lane: u64 = 99u64
+        if c0s[j] == tag && t.buckets[bi].recs[0].to_u64() == klen && redblood.compact_table.fast_eq_arena(t.buckets[bi].recs, 2u64, k) {
+            hit_lane = 0u64
+        } else if t.buckets[bi].ctrl[1] == tag && t.buckets[bi].recs[30].to_u64() == klen && redblood.compact_table.fast_eq_arena(t.buckets[bi].recs, 32u64, k) {
+            hit_lane = 1u64
+        } else if t.buckets[bi].ctrl[2] == tag && t.buckets[bi].recs[60].to_u64() == klen && redblood.compact_table.fast_eq_arena(t.buckets[bi].recs, 62u64, k) {
+            hit_lane = 2u64
+        } else if t.buckets[bi].ctrl[3] == tag && t.buckets[bi].recs[90].to_u64() == klen && redblood.compact_table.fast_eq_arena(t.buckets[bi].recs, 92u64, k) {
+            hit_lane = 3u64
+        }
+        if hit_lane < 4u64 {
+            let vo = hit_lane * REC_STRIDE + 2u64 + klen
+            t.buckets[bi].recs[hit_lane * REC_STRIDE + 1u64] = vlen.to_u8()
+            for b in 0..vlen { t.buckets[bi].recs[vo + b] = val[b] }
+            updated = updated + 1u64
+        } else {
+            // Fallback probe for overflowed keys
+            let cur = (bi + 1u64) & mask
+            let step: u64 = 1u64
+            while true {
+                let done = for l in 0..4u64 {
+                    if t.buckets[cur].ctrl[l] == tag {
+                        let so = l * REC_STRIDE
+                        if t.buckets[cur].recs[so].to_u64() == klen && redblood.compact_table.fast_eq_arena(t.buckets[cur].recs, so + 2u64, k) {
+                            t.buckets[cur].recs[so + 1u64] = vlen.to_u8()
+                            let vo = so + 2u64 + klen
+                            for b in 0..vlen { t.buckets[cur].recs[vo + b] = val[b] }
+                            updated = updated + 1u64
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if done { break }
+                if t.buckets[cur].ctrl[0] == CTRL_EMPTY || t.buckets[cur].ctrl[1] == CTRL_EMPTY || t.buckets[cur].ctrl[2] == CTRL_EMPTY || t.buckets[cur].ctrl[3] == CTRL_EMPTY {
+                    break
+                }
+                step = step + 1u64
+                cur = (cur + step) & mask
+            }
+        }
+    }
+    updated
+}
+
+// ============================================================================
+// ARCHITECTURE B2: InlineCacheBucket8 (256B = 2 Contiguous Cache Lines, NEON 8-way!)
+// ============================================================================
+@align(128)
+struct InlineBucket8 {
+    ctrl: [u8; 16],   // [0..8] = SIMD tags, [8..16] = 0xFF sentinels!
+    recs: [u8; 240],  // 8 slots x 30B inline records!
+}
+
+fn InlineBucket8.empty() -> InlineBucket8 {
+    InlineBucket8 {
+        ctrl: [
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY,
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY,
+            CTRL_SENTINEL, CTRL_SENTINEL, CTRL_SENTINEL, CTRL_SENTINEL,
+            CTRL_SENTINEL, CTRL_SENTINEL, CTRL_SENTINEL, CTRL_SENTINEL,
+        ],
+        recs: [0u8; 240],
+    }
+}
+
+pub struct InlineTable8 {
+    buckets: Vec<InlineBucket8>,
+    mask: u64,
+    pub len: u64,
+}
+
+pub fn InlineTable8.with_capacity(min_keys: u64) -> InlineTable8 {
+    // Target ~87.5% load => 7 keys/bucket -> 36.6 B/key total (10.6 B/k ovh!)
+    let want = (min_keys * 10u64) / 68u64 + 16u64
+    let nb: u64 = 16u64
+    while nb < want { nb = nb << 1u64 }
+    let buckets = Vec.with_capacity<InlineBucket8>(nb)
+    for _ in 0..nb { buckets.push(InlineBucket8.empty()) }
+    InlineTable8 { buckets: move buckets, mask: nb - 1u64, len: 0u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn InlineTable8.insert_inline(mut t: InlineTable8, key: [u8], kh: u64, val: [u8]) -> bool {
+    let klen = key.len()
+    let vlen = val.len()
+    if klen + vlen > 28u64 { return false }
+    let tag = h2_tag(kh)
+    let empty_v = std.simd.u8x16.splat(CTRL_EMPTY)
+    let mask = t.mask
+    let bidx = kh & mask
+    let step: u64 = 0u64
+    while true {
+        let grp = std.simd.u8x16.from_array(t.buckets[bidx].ctrl)
+        let em = std.simd.boolx16.bitmask(grp == empty_v)
+        if em != 0u32 {
+            let lane = em.trailing_zeros().to_u64()
+            let so = lane * REC_STRIDE
+            t.buckets[bidx].ctrl[lane] = tag
+            t.buckets[bidx].recs[so] = klen.to_u8()
+            t.buckets[bidx].recs[so + 1u64] = vlen.to_u8()
+            for i in 0..klen { t.buckets[bidx].recs[so + 2u64 + i] = key[i] }
+            for i in 0..vlen { t.buckets[bidx].recs[so + 2u64 + klen + i] = val[i] }
+            t.len = t.len + 1u64
+            return true
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & mask
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn InlineTable8.get_resp(t: InlineTable8, key: [u8], kh: u64, mut out: std.bytes.Bytes) -> bool {
+    let tag_v = std.simd.u8x16.splat(h2_tag(kh))
+    let empty_v = std.simd.u8x16.splat(CTRL_EMPTY)
+    let klen = key.len()
+    let mask = t.mask
+    let bv = t.buckets.view_of()
+    let bidx = kh & mask
+    let step: u64 = 0u64
+    while true {
+        let grp = std.simd.u8x16.from_array(bv[bidx].ctrl)
+        let m = std.simd.boolx16.bitmask(grp == tag_v)
+        while m != 0u32 {
+            let lane = m.trailing_zeros().to_u64()
+            let so = lane * REC_STRIDE
+            if bv[bidx].recs[so].to_u64() == klen && redblood.compact_table.fast_eq_arena(bv[bidx].recs, so + 2u64, key) {
+                let vl = bv[bidx].recs[so + 1u64].to_u64()
+                let vo = so + 2u64 + klen
+                redblood.resp.write_bulk(bv[bidx].recs[vo..vo + vl], mut out)
+                return true
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_v) != 0u32 { return false }
+        step = step + 1u64
+        bidx = (bidx + step) & mask
+    }
+    false
+}
+
+/// 32-way software-pipelined NEON lookup on InlineTable8 (256B = 2 cache lines)!
+@inline(never)
+@overflow(wrap)
+pub fn InlineTable8.get32_pipelined_resp(
+    t: InlineTable8,
+    keys: [Vec<u8>],
+    hashes: [u64],
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let bv = t.buckets.view_of()
+    let mask = t.mask
+    let bidxs = [0u64; 32]
+    let masks = [0u32; 32]
+
+    // Stage 1: 32 parallel NEON tag matches across 32 independent buckets!
+    for j in 0..32u64 {
+        let h = hashes[j]
+        let bi = h & mask
+        bidxs[j] = bi
+        let grp = std.simd.u8x16.from_array(bv[bi].ctrl)
+        masks[j] = std.simd.boolx16.bitmask(grp == std.simd.u8x16.splat(h2_tag(h)))
+    }
+    // Stage 2: Touch the second cache line of each matched record if lane >= 4!
+    let hints = [0u8; 32]
+    for j in 0..32u64 {
+        let m = masks[j]
+        if m != 0u32 {
+            let so = m.trailing_zeros().to_u64() * REC_STRIDE
+            hints[j] = bv[bidxs[j]].recs[so]
+        }
+    }
+    // Stage 3: Verify & emit RESP2 bulk replies!
+    let hits: u64 = 0u64
+    for j in 0..32u64 {
+        let m = masks[j]
+        let k = keys[j].view_of()
+        if m != 0u32 {
+            let bi = bidxs[j]
+            let lane = m.trailing_zeros().to_u64()
+            let so = lane * REC_STRIDE
+            if hints[j].to_u64() == k.len() && redblood.compact_table.fast_eq_arena(bv[bi].recs, so + 2u64, k) {
+                let vl = bv[bi].recs[so + 1u64].to_u64()
+                let vo = so + 2u64 + k.len()
+                redblood.resp.write_bulk(bv[bi].recs[vo..vo + vl], mut out)
+                hits = hits + 1u64
+                continue
+            }
+        }
+        if t.get_resp(k, hashes[j], mut out) { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+    }
+    hits
+}
+
+/// 16-way pipelined IN-PLACE OVERWRITE on InlineTable8!
+@inline(never)
+@overflow(wrap)
+pub fn InlineTable8.set16_overwrite(
+    mut t: InlineTable8,
+    keys: [Vec<u8>],
+    hashes: [u64],
+    val: [u8],
+) -> u64 {
+    let mask = t.mask
+    let vlen = val.len()
+    let bidxs = [0u64; 16]
+    let masks = [0u32; 16]
+    for j in 0..16u64 {
+        let h = hashes[j]
+        let bi = h & mask
+        bidxs[j] = bi
+        let grp = std.simd.u8x16.from_array(t.buckets[bi].ctrl)
+        masks[j] = std.simd.boolx16.bitmask(grp == std.simd.u8x16.splat(h2_tag(h)))
+    }
+    let updated: u64 = 0u64
+    for j in 0..16u64 {
+        let bi = bidxs[j]
+        let k = keys[j].view_of()
+        let klen = k.len()
+        let m = masks[j]
+        let done = false
+        while m != 0u32 {
+            let lane = m.trailing_zeros().to_u64()
+            let so = lane * REC_STRIDE
+            if t.buckets[bi].recs[so].to_u64() == klen && redblood.compact_table.fast_eq_arena(t.buckets[bi].recs, so + 2u64, k) {
+                t.buckets[bi].recs[so + 1u64] = vlen.to_u8()
+                let vo = so + 2u64 + klen
+                for b in 0..vlen { t.buckets[bi].recs[vo + b] = val[b] }
+                updated = updated + 1u64
+                done = true
+                break
+            }
+            m = m & (m - 1u32)
+        }
+        if !done {
+            let tag_v = std.simd.u8x16.splat(h2_tag(hashes[j]))
+            let empty_v = std.simd.u8x16.splat(CTRL_EMPTY)
+            let cur = (bi + 1u64) & mask
+            let step: u64 = 1u64
+            while true {
+                let grp = std.simd.u8x16.from_array(t.buckets[cur].ctrl)
+                let m2 = std.simd.boolx16.bitmask(grp == tag_v)
+                let found = false
+                while m2 != 0u32 {
+                    let lane = m2.trailing_zeros().to_u64()
+                    let so = lane * REC_STRIDE
+                    if t.buckets[cur].recs[so].to_u64() == klen && redblood.compact_table.fast_eq_arena(t.buckets[cur].recs, so + 2u64, k) {
+                        t.buckets[cur].recs[so + 1u64] = vlen.to_u8()
+                        let vo = so + 2u64 + klen
+                        for b in 0..vlen { t.buckets[cur].recs[vo + b] = val[b] }
+                        updated = updated + 1u64
+                        found = true
+                        break
+                    }
+                    m2 = m2 & (m2 - 1u32)
+                }
+                if found { break }
+                if std.simd.boolx16.bitmask(grp == empty_v) != 0u32 { break }
+                step = step + 1u64
+                cur = (cur + step) & mask
+            }
+        }
+    }
+    updated
+}
+
+// ============================================================================
+// ARCHITECTURE C: TwoLevelFPTable (Flat 64-bit [16-bit FP | 48-bit Arena Off] Linear Probe)
+// ============================================================================
+pub struct TwoLevelFPTable {
+    entries: Vec<u64>, // 0 = empty, else (fp16 << 48) | (off + 1)
+    arena: Vec<u8>,
+    mask: u64,
+    pub len: u64,
+}
+
+pub fn TwoLevelFPTable.with_capacity(min_keys: u64) -> TwoLevelFPTable {
+    let want = (min_keys * 10u64) / 7u64 + 16u64
+    let cap: u64 = 16u64
+    while cap < want { cap = cap << 1u64 }
+    let entries = Vec.with_capacity<u64>(cap)
+    for _ in 0..cap { entries.push(0u64) }
+    TwoLevelFPTable {
+        entries: move entries,
+        arena: Vec.with_capacity<u8>(min_keys * 28u64 + 4096u64),
+        mask: cap - 1u64,
+        len: 0u64,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn fp16_of(h: u64) -> u64 {
+    let fp = (h >> 48u64) & 65535u64
+    if fp == 0u64 { 1u64 } else { fp }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn TwoLevelFPTable.insert_rec(mut t: TwoLevelFPTable, key: [u8], kh: u64, val: [u8]) {
+    let off = t.arena.len()
+    t.arena.push(key.len().to_u8())
+    t.arena.push(val.len().to_u8())
+    t.arena.push_bytes(key)
+    t.arena.push_bytes(val)
+    let word = (fp16_of(kh) << 48u64) | (off + 1u64)
+    let mask = t.mask
+    let idx = kh & mask
+    while t.entries[idx] != 0u64 { idx = (idx + 1u64) & mask }
+    t.entries[idx] = word
+    t.len = t.len + 1u64
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn TwoLevelFPTable.get32_pipelined_resp(
+    t: TwoLevelFPTable,
+    keys: [Vec<u8>],
+    hashes: [u64],
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let ev = t.entries.view_of()
+    let av = t.arena.view_of()
+    let mask = t.mask
+    let offs = [0u64; 32]
+    let valid = [false; 32]
+    let hbs = [255u8; 32]
+
+    for j in 0..32u64 {
+        let h = hashes[j]
+        let w = ev[h & mask]
+        if (w >> 48u64) == fp16_of(h) {
+            offs[j] = (w & 281474976710655u64) - 1u64
+            valid[j] = true
+        }
+    }
+    for j in 0..32u64 {
+        if valid[j] { hbs[j] = av[offs[j]] }
+    }
+    let hits: u64 = 0u64
+    for j in 0..32u64 {
+        let k = keys[j].view_of()
+        if valid[j] && hbs[j].to_u64() == k.len() && redblood.compact_table.fast_eq_arena(av, offs[j] + 2u64, k) {
+            let vl = av[offs[j] + 1u64].to_u64()
+            let vo = offs[j] + 2u64 + k.len()
+            redblood.resp.write_bulk(av[vo..vo + vl], mut out)
+            hits = hits + 1u64
+        } else {
+            // Linear probe fallback
+            let h = hashes[j]
+            let fp = fp16_of(h)
+            let idx = h & mask
+            let found = false
+            while true {
+                let w = ev[idx]
+                if w == 0u64 { break }
+                if (w >> 48u64) == fp {
+                    let o = (w & 281474976710655u64) - 1u64
+                    if av[o].to_u64() == k.len() && redblood.compact_table.fast_eq_arena(av, o + 2u64, k) {
+                        let vl = av[o + 1u64].to_u64()
+                        let vo = o + 2u64 + k.len()
+                        redblood.resp.write_bulk(av[vo..vo + vl], mut out)
+                        hits = hits + 1u64
+                        found = true
+                        break
+                    }
+                }
+                idx = (idx + 1u64) & mask
+            }
+            if !found { redblood.resp.write_null_bulk(mut out) }
+        }
+    }
+    hits
+}
+
+// ============================================================================
+// ARCHITECTURE D: AdaptiveHotCold (SegmentedBucket14 + 4096-slot L2 Hot Direct Cache)
+// ============================================================================
+@align(64)
+@derive(Copy)
+struct HotSlot {
+    hash: u64,
+    klen: u8,
+    vlen: u8,
+    data: [u8; 46], // key+val inline up to 46B -> 64B exact cache line
+}
+
+fn HotSlot.empty() -> HotSlot {
+    HotSlot { hash: 0u64, klen: 0u8, vlen: 0u8, data: [0u8; 46] }
+}
+
+pub struct AdaptiveHotCold {
+    pub cold: redblood.segmented_table.SegmentedBucket14,
+    hot: Vec<HotSlot>,
+    hot_mask: u64,
+    pub hot_hits: u64,
+}
+
+pub fn AdaptiveHotCold.new() -> AdaptiveHotCold {
+    let cap: u64 = 4096u64 // 256 KiB -> fits completely in L2!
+    let hot = Vec.with_capacity<HotSlot>(cap)
+    for _ in 0..cap { hot.push(HotSlot.empty()) }
+    AdaptiveHotCold {
+        cold: redblood.segmented_table.SegmentedBucket14.new(),
+        hot: move hot,
+        hot_mask: cap - 1u64,
+        hot_hits: 0u64,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn AdaptiveHotCold.get_resp(mut t: AdaptiveHotCold, key: [u8], kh: u64, mut out: std.bytes.Bytes) -> bool {
+    let hi = kh & t.hot_mask
+    let klen = key.len()
+    if t.hot[hi].hash == kh && kh != 0u64 && t.hot[hi].klen.to_u64() == klen {
+        if redblood.compact_table.fast_eq_arena(t.hot[hi].data, 0u64, key) {
+            let vl = t.hot[hi].vlen.to_u64()
+            redblood.resp.write_bulk(t.hot[hi].data[klen..klen + vl], mut out)
+            t.hot_hits = t.hot_hits + 1u64
+            return true
+        }
+    }
+    let before = out.len()
+    let (st, _) = t.cold.fast_get_resp(key, kh, 0u8, 0u64, mut out)
+    if st == 1u8 {
+        // Promote short record into L2 hot cache!
+        let written = out.view_of()
+        // Parse value directly from emitted RESP bulk if short (vlen <= 46 - klen)
+        let total_w = written.len() - before
+        if total_w >= 7u64 && klen + 16u64 <= 46u64 {
+            // Find first \n after $len\r\n
+            let vs = before + 5u64
+            if total_w == 23u64 && written[before + 1u64] == 49u8 && written[before + 2u64] == 54u8 {
+                t.hot[hi].hash = kh
+                t.hot[hi].klen = klen.to_u8()
+                t.hot[hi].vlen = 16u8
+                for i in 0..klen { t.hot[hi].data[i] = key[i] }
+                for i in 0..16u64 { t.hot[hi].data[klen + i] = written[vs + i] }
+            }
+        }
+        return true
+    }
+    false
+}
+
+// ============================================================================
+// SHOOTOUT RUNNER (`--bench-v6 [num_keys] [num_reads]`)
+// ============================================================================
+@inline
+@overflow(wrap)
+fn fmt_k10(mut dst: Vec<u8>, id: u64) {
+    dst.clear()
+    dst.push(107u8); dst.push(58u8)
+    let d7 = (id / 10000000u64) % 10u64
+    let d6 = (id / 1000000u64) % 10u64
+    let d5 = (id / 100000u64) % 10u64
+    let d4 = (id / 10000u64) % 10u64
+    let d3 = (id / 1000u64) % 10u64
+    let d2 = (id / 100u64) % 10u64
+    let d1 = (id / 10u64) % 10u64
+    let d0 = id % 10u64
+    dst.push((48u64 + d7).to_u8())
+    dst.push((48u64 + d6).to_u8())
+    dst.push((48u64 + d5).to_u8())
+    dst.push((48u64 + d4).to_u8())
+    dst.push((48u64 + d3).to_u8())
+    dst.push((48u64 + d2).to_u8())
+    dst.push((48u64 + d1).to_u8())
+    dst.push((48u64 + d0).to_u8())
+}
+
+@inline
+@overflow(wrap)
+fn next_rng(s: u64) -> u64 {
+    let x = s ^ (s << 13u64)
+    let y = x ^ (x >> 7u64)
+    y ^ (y << 17u64)
+}
+
+pub fn run_v6_architecture_shootout(num_keys: u64, num_reads: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hdr = "=== REDBLOOD V6 STORAGE ARCHITECTURE SHOOTOUT (${num_keys} keys, 26B payload, ${num_reads} validated ops) ===\n"
+    let _ = try { std.sys.Stdio.write_out(hdr)?; true } catch { std.sys.IoError { .. } => false }
+    let val = std.bytes.of_str("0123456789abcdef")
+    let val2 = std.bytes.of_str("fedcba9876543210")
+
+    // Pre-generate 32-key batch buffers for fair apples-to-apples comparison
+    let qkeys = Vec.with_capacity<Vec<u8>>(32u64)
+    let qhashes = Vec.with_capacity<u64>(32u64)
+    for _ in 0..32u64 {
+        qkeys.push(Vec.with_capacity<u8>(16u64))
+        qhashes.push(0u64)
+    }
+
+    // [0] SegmentedBucket14 (v5.1 baseline, pipe16 + inlined write_bulk)
+    {
+        let tbl = redblood.segmented_table.SegmentedBucket14.new()
+        let kbuf = Vec.with_capacity<u8>(16u64)
+        let t0 = std.perf.now_ns()
+        for i in 0..num_keys {
+            fmt_k10(mut kbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf.view_of())
+            let _ = tbl.set_str_accounting(kbuf.view_of(), kh, val, false, 1u64)
+        }
+        let load_ms = (std.perf.now_ns() - t0) / 1000000u64
+
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let rng: u64 = 1234567891234567u64
+        let hits: u64 = 0u64
+        let t1 = std.perf.now_ns()
+        let batches = num_reads / 16u64
+        for _ in 0..batches {
+            out.clear()
+            for j in 0..16u64 {
+                rng = next_rng(rng)
+                fmt_k10(mut qkeys[j], rng % num_keys)
+                qhashes[j] = redblood.compact.hash_key_bytes(qkeys[j].view_of())
+            }
+            hits = hits + tbl.get16_pipelined_resp(qkeys[0..16], qhashes[0..16], mut out)
+        }
+        let dt_g = std.perf.now_ns() - t1
+        let ns_g = dt_g / (batches * 16u64)
+        let mops_g = if dt_g > 0u64 { ((batches * 16u64) * 1000u64) / dt_g } else { 0u64 }
+
+        // Scalar SET overwrite
+        rng = 9876543219876543u64
+        let t2 = std.perf.now_ns()
+        for _ in 0..num_reads {
+            rng = next_rng(rng)
+            fmt_k10(mut kbuf, rng % num_keys)
+            let kh = redblood.compact.hash_key_bytes(kbuf.view_of())
+            let _ = tbl.set_str_accounting(kbuf.view_of(), kh, val2, false, 1u64)
+        }
+        let dt_s = std.perf.now_ns() - t2
+        let ns_s = dt_s / num_reads
+        let bpk = tbl.approx_bytes() / num_keys
+        let ovh = if bpk > 26u64 { bpk - 26u64 } else { 0u64 }
+        let msg = "  [0] SegmentedBucket14 (v5.1)  | load=${load_ms}ms | pipe16 GET=${ns_g}ns (${mops_g}M/s) | SET=${ns_s}ns | mem=${bpk}B/k (ovh=${ovh}B/k) | hits=${hits}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // [B1] InlineCacheBucket4 (128B EXACT single cache line!)
+    {
+        let tbl = InlineTable4.with_capacity(num_keys)
+        let kbuf = Vec.with_capacity<u8>(16u64)
+        let t0 = std.perf.now_ns()
+        for i in 0..num_keys {
+            fmt_k10(mut kbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf.view_of())
+            let _ = tbl.insert_inline(kbuf.view_of(), kh, val)
+        }
+        let load_ms = (std.perf.now_ns() - t0) / 1000000u64
+
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let rng: u64 = 1234567891234567u64
+        let hits: u64 = 0u64
+        let t1 = std.perf.now_ns()
+        let batches = num_reads / 32u64
+        for _ in 0..batches {
+            out.clear()
+            for j in 0..32u64 {
+                rng = next_rng(rng)
+                fmt_k10(mut qkeys[j], rng % num_keys)
+                qhashes[j] = redblood.compact.hash_key_bytes(qkeys[j].view_of())
+            }
+            hits = hits + tbl.get32_pipelined_resp(qkeys[0..32], qhashes[0..32], mut out)
+        }
+        let dt_g = std.perf.now_ns() - t1
+        let ns_g = dt_g / (batches * 32u64)
+        let mops_g = if dt_g > 0u64 { ((batches * 32u64) * 1000u64) / dt_g } else { 0u64 }
+
+        // 16-way pipelined in-place SET overwrite!
+        rng = 9876543219876543u64
+        let upd: u64 = 0u64
+        let sbatches = num_reads / 16u64
+        let t2 = std.perf.now_ns()
+        for _ in 0..sbatches {
+            for j in 0..16u64 {
+                rng = next_rng(rng)
+                fmt_k10(mut qkeys[j], rng % num_keys)
+                qhashes[j] = redblood.compact.hash_key_bytes(qkeys[j].view_of())
+            }
+            upd = upd + tbl.set16_overwrite(qkeys[0..16], qhashes[0..16], val2)
+        }
+        let dt_s = std.perf.now_ns() - t2
+        let ns_s = dt_s / (sbatches * 16u64)
+        let mops_s = if dt_s > 0u64 { ((sbatches * 16u64) * 1000u64) / dt_s } else { 0u64 }
+
+        let bpk = (tbl.buckets.cap() * 128u64) / num_keys
+        let ovh = if bpk > 26u64 { bpk - 26u64 } else { 0u64 }
+        let msg = "  [B1] InlineBucket4 (128B 1CL) | load=${load_ms}ms | pipe32 GET=${ns_g}ns (${mops_g}M/s) | pipe16 SET=${ns_s}ns (${mops_s}M/s) | mem=${bpk}B/k (ovh=${ovh}B/k) | hits=${hits}/${upd}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // [B2] InlineCacheBucket8 (256B = 2 cache lines, NEON 8-way!)
+    {
+        let tbl = InlineTable8.with_capacity(num_keys)
+        let kbuf = Vec.with_capacity<u8>(16u64)
+        let t0 = std.perf.now_ns()
+        for i in 0..num_keys {
+            fmt_k10(mut kbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf.view_of())
+            let _ = tbl.insert_inline(kbuf.view_of(), kh, val)
+        }
+        let load_ms = (std.perf.now_ns() - t0) / 1000000u64
+
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let rng: u64 = 1234567891234567u64
+        let hits: u64 = 0u64
+        let t1 = std.perf.now_ns()
+        let batches = num_reads / 32u64
+        for _ in 0..batches {
+            out.clear()
+            for j in 0..32u64 {
+                rng = next_rng(rng)
+                fmt_k10(mut qkeys[j], rng % num_keys)
+                qhashes[j] = redblood.compact.hash_key_bytes(qkeys[j].view_of())
+            }
+            hits = hits + tbl.get32_pipelined_resp(qkeys[0..32], qhashes[0..32], mut out)
+        }
+        let dt_g = std.perf.now_ns() - t1
+        let ns_g = dt_g / (batches * 32u64)
+        let mops_g = if dt_g > 0u64 { ((batches * 32u64) * 1000u64) / dt_g } else { 0u64 }
+
+        rng = 9876543219876543u64
+        let upd: u64 = 0u64
+        let sbatches = num_reads / 16u64
+        let t2 = std.perf.now_ns()
+        for _ in 0..sbatches {
+            for j in 0..16u64 {
+                rng = next_rng(rng)
+                fmt_k10(mut qkeys[j], rng % num_keys)
+                qhashes[j] = redblood.compact.hash_key_bytes(qkeys[j].view_of())
+            }
+            upd = upd + tbl.set16_overwrite(qkeys[0..16], qhashes[0..16], val2)
+        }
+        let dt_s = std.perf.now_ns() - t2
+        let ns_s = dt_s / (sbatches * 16u64)
+        let mops_s = if dt_s > 0u64 { ((sbatches * 16u64) * 1000u64) / dt_s } else { 0u64 }
+
+        let bpk = (tbl.buckets.cap() * 256u64) / num_keys
+        let ovh = if bpk > 26u64 { bpk - 26u64 } else { 0u64 }
+        let msg = "  [B2] InlineBucket8 (256B NEON)| load=${load_ms}ms | pipe32 GET=${ns_g}ns (${mops_g}M/s) | pipe16 SET=${ns_s}ns (${mops_s}M/s) | mem=${bpk}B/k (ovh=${ovh}B/k) | hits=${hits}/${upd}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // [C] TwoLevelFPTable (16-bit FP + 48-bit Arena Offset)
+    {
+        let tbl = TwoLevelFPTable.with_capacity(num_keys)
+        let kbuf = Vec.with_capacity<u8>(16u64)
+        let t0 = std.perf.now_ns()
+        for i in 0..num_keys {
+            fmt_k10(mut kbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf.view_of())
+            tbl.insert_rec(kbuf.view_of(), kh, val)
+        }
+        let load_ms = (std.perf.now_ns() - t0) / 1000000u64
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let rng: u64 = 1234567891234567u64
+        let hits: u64 = 0u64
+        let t1 = std.perf.now_ns()
+        let batches = num_reads / 32u64
+        for _ in 0..batches {
+            out.clear()
+            for j in 0..32u64 {
+                rng = next_rng(rng)
+                fmt_k10(mut qkeys[j], rng % num_keys)
+                qhashes[j] = redblood.compact.hash_key_bytes(qkeys[j].view_of())
+            }
+            hits = hits + tbl.get32_pipelined_resp(qkeys[0..32], qhashes[0..32], mut out)
+        }
+        let dt_g = std.perf.now_ns() - t1
+        let ns_g = dt_g / (batches * 32u64)
+        let mops_g = if dt_g > 0u64 { ((batches * 32u64) * 1000u64) / dt_g } else { 0u64 }
+        let bpk = (tbl.entries.cap() * 8u64 + tbl.arena.cap()) / num_keys
+        let ovh = if bpk > 26u64 { bpk - 26u64 } else { 0u64 }
+        let msg = "  [C]  TwoLevelFP (16b FP+Arena)| load=${load_ms}ms | pipe32 GET=${ns_g}ns (${mops_g}M/s) | mem=${bpk}B/k (ovh=${ovh}B/k) | hits=${hits}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // [D] AdaptiveHotCold (Uniform vs Zipf-like 80/20 hot-set!)
+    {
+        let tbl = AdaptiveHotCold.new()
+        let kbuf = Vec.with_capacity<u8>(16u64)
+        for i in 0..num_keys {
+            fmt_k10(mut kbuf, i)
+            let kh = redblood.compact.hash_key_bytes(kbuf.view_of())
+            let _ = tbl.cold.set_str_accounting(kbuf.view_of(), kh, val, false, 1u64)
+        }
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        let rng: u64 = 1234567891234567u64
+        let hits_u: u64 = 0u64
+        let t1 = std.perf.now_ns()
+        for _ in 0..num_reads {
+            out.clear()
+            rng = next_rng(rng)
+            fmt_k10(mut kbuf, rng % num_keys)
+            let kh = redblood.compact.hash_key_bytes(kbuf.view_of())
+            if tbl.get_resp(kbuf.view_of(), kh, mut out) { hits_u = hits_u + 1u64 }
+        }
+        let ns_u = (std.perf.now_ns() - t1) / num_reads
+        let hh_u = tbl.hot_hits
+        // Skewed workload: 80% accesses to hot 2,000 keys, 20% uniform!
+        let hits_z: u64 = 0u64
+        tbl.hot_hits = 0u64
+        let t2 = std.perf.now_ns()
+        for q in 0..num_reads {
+            out.clear()
+            rng = next_rng(rng)
+            let id = if (q % 5u64) != 0u64 { rng % 2000u64 } else { rng % num_keys }
+            fmt_k10(mut kbuf, id)
+            let kh = redblood.compact.hash_key_bytes(kbuf.view_of())
+            if tbl.get_resp(kbuf.view_of(), kh, mut out) { hits_z = hits_z + 1u64 }
+        }
+        let ns_z = (std.perf.now_ns() - t2) / num_reads
+        let msg = "  [D]  AdaptiveHotCold (4K L2$) | uniform GET=${ns_u}ns (hot_hits=${hh_u}) | 80/20 skew GET=${ns_z}ns (hot_hits=${tbl.hot_hits}/${hits_z})\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // [10-CORE NATIVE SHOOTOUT] InlineBucket4 vs InlineBucket8 at 10,000,000 total keys (1M/core x 10 cores)!
+    let per_core = num_keys / 10u64
+    let ops_per_core: u64 = 5000000u64
+    for arch in 0..2u64 {
+        let total_hits: u64 = 0u64
+        let total_bytes: u64 = 0u64
+        let max_ns: u64 = 0u64
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(u64, u64, u64), std.tasks.NoError>>()
+            for wid in 0..10u64 {
+                let t = fork {
+                    let v16 = std.bytes.of_str("0123456789abcdef")
+                    let kbuf = Vec.with_capacity<u8>(16u64)
+                    let qk = Vec.with_capacity<Vec<u8>>(32u64)
+                    let qh = Vec.with_capacity<u64>(32u64)
+                    for _ in 0..32u64 { qk.push(Vec.with_capacity<u8>(16u64)); qh.push(0u64) }
+                    let out = std.bytes.Bytes.with_capacity(4096u64)
+                    let base = wid * per_core
+                    let batches = ops_per_core / 32u64
+                    let hits: u64 = 0u64
+                    let bout: u64 = 0u64
+                    let rng = 999999937u64 + wid * 2654435761u64
+                    if arch == 0u64 {
+                        let tbl = InlineTable4.with_capacity(per_core)
+                        for i in 0..per_core {
+                            fmt_k10(mut kbuf, base + i)
+                            let _ = tbl.insert_inline(kbuf.view_of(), redblood.compact.hash_key_bytes(kbuf.view_of()), v16)
+                        }
+                        let ts = std.perf.now_ns()
+                        for _ in 0..batches {
+                            out.clear()
+                            for j in 0..32u64 {
+                                rng = next_rng(rng)
+                                fmt_k10(mut qk[j], base + (rng % per_core))
+                                qh[j] = redblood.compact.hash_key_bytes(qk[j].view_of())
+                            }
+                            hits = hits + tbl.get32_pipelined_resp(qk[0..32], qh[0..32], mut out)
+                            bout = bout + out.len()
+                        }
+                        (hits, bout, std.perf.now_ns() - ts)
+                    } else {
+                        let tbl = InlineTable8.with_capacity(per_core)
+                        for i in 0..per_core {
+                            fmt_k10(mut kbuf, base + i)
+                            let _ = tbl.insert_inline(kbuf.view_of(), redblood.compact.hash_key_bytes(kbuf.view_of()), v16)
+                        }
+                        let ts = std.perf.now_ns()
+                        for _ in 0..batches {
+                            out.clear()
+                            for j in 0..32u64 {
+                                rng = next_rng(rng)
+                                fmt_k10(mut qk[j], base + (rng % per_core))
+                                qh[j] = redblood.compact.hash_key_bytes(qk[j].view_of())
+                            }
+                            hits = hits + tbl.get32_pipelined_resp(qk[0..32], qh[0..32], mut out)
+                            bout = bout + out.len()
+                        }
+                        (hits, bout, std.perf.now_ns() - ts)
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+            Vec.drain_with(move tasks) { move t =>
+                let (h, b, dt) = std.tasks.Task.join_ok(move t)
+                total_hits = total_hits + h
+                total_bytes = total_bytes + b
+                if dt > max_ns { max_ns = dt }
+            }
+        }
+        let ops_s = if max_ns > 0u64 { (total_hits * 1000000000u64) / max_ns } else { 0u64 }
+        let mops = ops_s / 1000000u64
+        let label = if arch == 0u64 { "InlineBucket4 (128B 1CL) pipe32" } else { "InlineBucket8 (256B NEON) pipe32" }
+        let msg = "  [10-CORE NATIVE ${num_keys}k] ${label}: ${ops_s} ops/s (${mops}M/s, hits=${total_hits}, resp_bytes=${total_bytes})\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

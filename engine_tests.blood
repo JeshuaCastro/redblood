@@ -1,0 +1,248 @@
+namespace redblood.engine_tests
+
+// The table the server stores strings in, checked against a plain `Map`, and the fused batch path,
+// checked against one command at a time.
+
+fn next(mut s: u64) -> u64 {
+    s = s ^ (s << 13u64)
+    s = s ^ (s >> 7u64)
+    s = s ^ (s << 17u64)
+    s
+}
+
+fn seeded(seed: u64) -> u64 {
+    std.hash.mix64(seed.wrapping_add(0x9e3779b97f4a7c15u64)) | 1u64
+}
+
+fn bulk(b: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(36u8)
+    out.push_u64(b.len())
+    out.push_str("\r\n")
+    out.push_bytes(b)
+    out.push_str("\r\n")
+}
+
+/// Key `i`. Lengths cover empty, one-word, two-word, the 28-byte inline limit and 128+ byte headers.
+fn make_key(i: u64) -> Vec<u8> {
+    let k = Vec.new<u8>()
+    if i == 0u64 { return k }
+    let len = [1u64, 2u64, 3u64, 4u64, 7u64, 8u64, 9u64, 12u64, 15u64, 16u64, 17u64, 20u64, 21u64, 28u64, 31u64, 32u64, 33u64, 127u64, 128u64, 150u64][i % 20u64]
+    let x = i
+    for _ in 0..len {
+        k.push((x & 255u64).to_u8())
+        x = (x >> 8u64) ^ (i.wrapping_mul(31u64) & 127u64)
+    }
+    // `i` itself must survive in short keys
+    if len < 3u64 { k.push((i >> 8u64).to_u8()); k.push(200u8); k.push(len.to_u8()) }
+    k
+}
+
+fn make_val(mut r: u64) -> Vec<u8> {
+    let len = [0u64, 1u64, 5u64, 8u64, 11u64, 12u64, 13u64, 16u64, 24u64, 27u64, 28u64, 29u64, 100u64, 127u64, 128u64, 400u64][next(mut r) % 16u64]
+    let v = Vec.with_capacity<u8>(len)
+    for _ in 0..len { v.push((97u64 + next(mut r) % 26u64).to_u8()) }
+    v
+}
+
+test "string table agrees with a map under random set, int, delete and expiry flags" (seed: u64) {
+    let r = seeded(seed)
+    let t = redblood.inline_table.InlineSegBucket4.with_seed(redblood.compact.HashSeed { s0: next(mut r), s1: next(mut r) })
+    let model = Map.new<Vec<u8>, Vec<u8>>()
+    let out = std.bytes.Bytes.new()
+    let want = std.bytes.Bytes.new()
+    let keys = 300u64 + next(mut r) % 4000u64
+    for step in 0..12000u64 {
+        let k = make_key(next(mut r) % keys)
+        let h = redblood.compact.hash_key_seeded(k, t.seed)
+        let op = next(mut r) % 16u64
+        let flags = [redblood.inline_table.SET_FLAG_ALLOW_INLINE, redblood.inline_table.SET_FLAG_EXPIRY, 0u8][next(mut r) % 3u64]
+        if op < 8u64 {
+            let v = make_val(mut r)
+            let _ = t.set_str_accounting(k, h, v, step, flags)
+            model.insert(k, v)
+        } else if op < 10u64 {
+            let n = next(mut r).to_i64()
+            let _ = t.set_int_accounting(k, h, n, step, flags)
+            let v = Vec.new<u8>()
+            v.push_i64(n)
+            model.insert(k, v)
+        } else if op < 14u64 {
+            assert t.del_accounting(k, h).is_some() == model.remove(k).is_some()
+        } else {
+            out.clear()
+            want.clear()
+            let (st, _) = t.fast_get_resp(k, h, 0u8, 0u64, mut out)
+            if model.lookup(k) is .Some(v) { bulk(v, mut want) }
+            assert (st == 1u8) == (want.len() > 0u64)
+            assert std.bytes.cmp(out.view_of(), want.view_of()) is .Equal
+        }
+        assert t.len == model.len()
+    }
+    model.for_each { k, v =>
+        let h = redblood.compact.hash_key_seeded(k, t.seed)
+        let .Some(idx) = t.find_slot(k, h) else { assert false; return }
+        assert t.slot_val_to_vec(idx) == v
+        assert t.slot_key_to_vec(idx) == k
+        assert t.slot_val_len(idx) == v.len()
+    }
+    let handles = Vec.new<u64>()
+    t.push_all_handles(mut handles)
+    assert handles.len() == model.len()
+}
+
+test "arena accounting returns to zero after every key is deleted" {
+    let t = redblood.inline_table.InlineSegBucket4.new()
+    let r = 77u64
+    let mem: u64 = 0u64
+    for i in 0..3000u64 {
+        let k = make_key(i)
+        let h = redblood.compact.hash_key_bytes(k)
+        for _ in 0..3u64 {
+            let (old_b, new_b, _) = t.set_str_accounting(k, h, make_val(mut r), 1u64, redblood.inline_table.SET_FLAG_ALLOW_INLINE)
+            mem = mem - old_b + new_b
+        }
+    }
+    let n = t.len
+    let gone: u64 = 0u64
+    for i in 0..3000u64 {
+        let k = make_key(i)
+        if t.del_accounting(k, redblood.compact.hash_key_bytes(k)) is .Some((b, _)) {
+            mem = mem - b
+            gone = gone + 1u64
+        }
+    }
+    assert gone == n
+    assert t.len == 0u64
+    assert mem == 0u64
+    assert t.compactions > 0u64
+}
+
+test "keys that share every hash bit fill one segment without growing the table forever" {
+    // Someone who knows the seed can cancel the first factor: every key below has the same hash.
+    let t = redblood.inline_table.InlineSegBucket4.new()
+    let out = std.bytes.Bytes.new()
+    let h0: u64 = 0u64
+    for i in 1..900u64 {
+        let k = Vec.new<u8>()
+        k.push_u64_le(t.seed.s0)
+        k.push_u64_le(i)
+        let h = redblood.compact.hash_key_bytes(k)
+        if i == 1u64 { h0 = h }
+        assert h == h0
+        let _ = t.set_str_accounting(k, h, k, 1u64, 0u8)
+    }
+    assert t.len == 899u64
+    assert t.approx_bytes() < 8388608u64
+    for i in 1..900u64 {
+        let k = Vec.new<u8>()
+        k.push_u64_le(t.seed.s0)
+        k.push_u64_le(i)
+        out.clear()
+        let (st, _) = t.fast_get_resp(k, h0, 0u8, 0u64, mut out)
+        assert st == 1u8
+    }
+}
+
+test "seeds change hashes, and long keys have no seed-independent collisions" {
+    let a = redblood.compact.HashSeed { s0: 1u64, s1: 2u64 }
+    let b = redblood.compact.HashSeed { s0: 3u64, s1: 4u64 }
+    let same: u64 = 0u64
+    let seen = Set.new<u64>()
+    for i in 0..20000u64 {
+        let k = Vec.new<u8>()
+        // 40-byte keys: varying prefix, then words that equal public constants
+        k.push_u64_le(i)
+        k.push_u64_le(0x9e3779b97f4a7c15u64)
+        k.push_u64_le(0xe7037ed1a0b428dbu64)
+        k.push_u64_le(0x8ebc6af09c88c6e3u64)
+        k.push_u64_le(7u64)
+        let h = redblood.compact.hash_key_seeded(k, a)
+        let _ = seen.insert(h)
+        if h == redblood.compact.hash_key_seeded(k, b) { same = same + 1u64 }
+    }
+    assert same == 0u64
+    assert seen.len() == 20000u64
+    // zero padding must not make "a" and "a\0" equal
+    let k1 = [97u8]
+    let k2 = [97u8, 0u8]
+    assert redblood.compact.hash_key_seeded(k1, a) != redblood.compact.hash_key_seeded(k2, a)
+}
+
+test "fused batch path matches one command at a time" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let r = seeded(seed)
+        let hs = redblood.compact.HashSeed { s0: next(mut r), s1: next(mut r) }
+        let one = redblood.store.Store.with_seed(hs)
+        let many = redblood.shard.ShardedStore.with_seed(hs, 0u64, redblood.store.EvictionPolicy.NoEviction, 1u64)
+        defer many.release()
+        let sc = redblood.shard.BatchScratch.new()
+        let spans = Vec.new<redblood.resp.Span>()
+        let wire = std.bytes.Bytes.new()
+        let got = std.bytes.Bytes.new()
+        let want = std.bytes.Bytes.new()
+        let keys = [40u64, 600u64, 6000u64][next(mut r) % 3u64]
+        let used_total: u64 = 0u64
+        for round in 0..40u64 {
+            wire.clear()
+            got.clear()
+            want.clear()
+            // rounds of only GET, only SET, and both take different kernels
+            let kind = round % 3u64
+            let n = 24u64 + next(mut r) % 700u64
+            for _ in 0..n {
+                let k = make_key(next(mut r) % keys)
+                if k.len() > 99u64 { k.truncate(99u64) }
+                if kind == 1u64 || (kind == 2u64 && next(mut r) % 3u64 == 0u64) {
+                    let v = make_val(mut r)
+                    if v.len() > 99u64 { v.truncate(99u64) }
+                    wire.push_str("*3\r\n$3\r\nSET\r\n")
+                    bulk(k, mut wire)
+                    bulk(v, mut wire)
+                } else {
+                    wire.push_str("*2\r\n$3\r\nGET\r\n")
+                    bulk(k, mut wire)
+                }
+            }
+            let full = wire.len()
+            // a frame cut short must be left for the next read
+            wire.push_str("*2\r\n$3\r\nGET\r\n$5\r\nab")
+            let used = many.try_exec_fast_soa_batch(wire.view_of(), 0u64, 0u64, mut got, mut sc)
+            assert used == full
+            used_total = used_total + used
+            let raw = wire.view_of()
+            let at: u64 = 0u64
+            while at < used {
+                match redblood.resp.parse_cmd_spans(raw[at..used], mut spans) {
+                    .CompleteResp { consumed } => {
+                        let _ = one.execute_spans(raw[at..used], spans, 0u64, mut want)
+                        at = at + consumed
+                    },
+                    _ => { assert false; return },
+                }
+            }
+            assert std.bytes.cmp(got.view_of(), want.view_of()) is .Equal
+        }
+        assert used_total > 0u64
+    }
+}
+
+test "log replay uses the recorded clock and reports a torn tail" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let raw = std.bytes.of_str("#TS:1000\r\n*5\r\n$3\r\nSET\r\n$1\r\nn\r\n$1\r\n5\r\n$2\r\nPX\r\n$3\r\n100\r\n#TS:1050\r\n*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n#TS:2000\r\n*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n")
+        let good = raw.len()
+        raw.push_str("*2\r\n$4\r\nINCR\r\n$1")
+        std.sys.Fs.write("a.aof", raw)?
+        let s = redblood.shard.ShardedStore.new()
+        defer s.release()
+        let st = s.replay_aof("a.aof")?
+        assert st.commands == 3u64
+        assert st.valid_bytes == good
+        assert !st.corrupt
+        let out = std.bytes.Bytes.new()
+        let _ = s.exec_single_argv([std.bytes.of_str("GET"), std.bytes.of_str("n")], 2000u64, mut out)
+        assert out.to_str()? == "$1\r\n1\r\n"
+        redblood.aof.drop_torn_tail("a.aof", st)?
+        assert std.sys.Fs.read("a.aof")?.len() == good
+        assert std.sys.Fs.read("a.aof.torn")?.len() == st.truncated_tail_bytes
+    }
+}

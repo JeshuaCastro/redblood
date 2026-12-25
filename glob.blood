@@ -1,0 +1,107 @@
+namespace redblood.glob
+
+/// Redis-compatible glob pattern matching (`*`, `?`, `[abc]`, `[a-z]`, `[^a]`, `\x`).
+pub fn matches(pattern: [u8], text: [u8]) -> bool {
+    match_at(pattern, 0u64, text, 0u64)
+}
+
+fn match_at(pat: [u8], pi_init: u64, txt: [u8], ti_init: u64) -> bool {
+    let pi = pi_init
+    let ti = ti_init
+    let plen = pat.len()
+    let tlen = txt.len()
+
+    while pi < plen {
+        let p = pat[pi]
+        if p == 42u8 {
+            // '*' collapse consecutive wildcards
+            while pi + 1u64 < plen && pat[pi + 1u64] == 42u8 {
+                pi = pi + 1u64
+            }
+            if pi + 1u64 == plen {
+                return true
+            }
+            let next_pi = pi + 1u64
+            let k = ti
+            while k <= tlen {
+                if match_at(pat, next_pi, txt, k) {
+                    return true
+                }
+                k = k + 1u64
+            }
+            return false
+        } else if p == 63u8 {
+            // '?' matches any single byte
+            if ti >= tlen {
+                return false
+            }
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if p == 91u8 {
+            // '[' character class
+            if ti >= tlen {
+                return false
+            }
+            pi = pi + 1u64
+            let negate = false
+            if pi < plen && pat[pi] == 94u8 {
+                negate = true
+                pi = pi + 1u64
+            }
+            let matched = false
+            let ch = txt[ti]
+            while pi < plen {
+                if pat[pi] == 93u8 {
+                    pi = pi + 1u64
+                    break
+                }
+                if pat[pi] == 92u8 && pi + 1u64 < plen {
+                    pi = pi + 1u64
+                    if pat[pi] == ch {
+                        matched = true
+                    }
+                    pi = pi + 1u64
+                } else if pi + 2u64 < plen && pat[pi + 1u64] == 45u8 && pat[pi + 2u64] != 93u8 {
+                    let lo = pat[pi]
+                    let hi = pat[pi + 2u64]
+                    let a = if lo <= hi { lo } else { hi }
+                    let b = if lo <= hi { hi } else { lo }
+                    if ch >= a && ch <= b {
+                        matched = true
+                    }
+                    pi = pi + 3u64
+                } else {
+                    if pat[pi] == ch {
+                        matched = true
+                    }
+                    pi = pi + 1u64
+                }
+            }
+            if negate {
+                matched = !matched
+            }
+            if !matched {
+                return false
+            }
+            ti = ti + 1u64
+        } else if p == 92u8 {
+            // '\' escape next char
+            if pi + 1u64 < plen {
+                pi = pi + 1u64
+            }
+            if ti >= tlen || pat[pi] != txt[ti] {
+                return false
+            }
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else {
+            if ti >= tlen || p != txt[ti] {
+                return false
+            }
+            pi = pi + 1u64
+            ti = ti + 1u64
+        }
+    }
+
+    ti == tlen
+}

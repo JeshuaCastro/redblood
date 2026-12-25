@@ -1,0 +1,115 @@
+namespace redblood.bench
+
+/// Baseline-compatible RESP parse benchmark (now using zero-copy SIMD span parser!).
+pub fn bench_resp_parse_set(mut b: std.perf.Bencher) -> u64 {
+    let raw = std.bytes.of_str("*3\r\n$3\r\nSET\r\n$7\r\nmykey:1\r\n$11\r\nhello world\r\n")
+    let spans = Vec.with_capacity<redblood.resp.Span>(8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        match redblood.resp.parse_cmd_spans(raw, mut spans) {
+            .CompleteResp { consumed } => {
+                acc = acc.wrapping_add(consumed)
+            },
+            _ => (),
+        }
+    }
+    acc
+}
+
+/// Baseline-compatible Store SET+GET benchmark (now using zero-alloc execute_spans!).
+pub fn bench_store_set_get(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    provide { std.sys.Clock.Fixed } {
+        let s = redblood.store.Store.new()
+        let set_wire = std.bytes.of_str("*3\r\n$3\r\nSET\r\n$9\r\nbench:key\r\n$22\r\nbench:value:1234567890\r\n")
+        let get_wire = std.bytes.of_str("*2\r\n$3\r\nGET\r\n$9\r\nbench:key\r\n")
+        let set_spans = Vec.with_capacity<redblood.resp.Span>(8u64)
+        let get_spans = Vec.with_capacity<redblood.resp.Span>(8u64)
+        let _ = redblood.resp.parse_cmd_spans(set_wire, mut set_spans)
+        let _ = redblood.resp.parse_cmd_spans(get_wire, mut get_spans)
+        let out = std.bytes.Bytes.with_capacity(128u64)
+
+        while b.step() {
+            out.clear()
+            let _ = s.execute_spans(set_wire, set_spans, 0u64, mut out)
+            let _ = s.execute_spans(get_wire, get_spans, 0u64, mut out)
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}
+
+/// Full end-to-end server hot path: parse + execute + encode into tx buffer (SET + GET + INCR).
+pub fn bench_e2e_pipeline_3ops(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    provide { std.sys.Clock.Fixed } {
+        let s = redblood.store.Store.new()
+        let wire = std.bytes.of_str(
+            "*3\r\n$3\r\nSET\r\n$5\r\nmykey\r\n$11\r\nhello world\r\n*2\r\n$3\r\nGET\r\n$5\r\nmykey\r\n*2\r\n$4\r\nINCR\r\n$3\r\nctr\r\n"
+        )
+        let spans = Vec.with_capacity<redblood.resp.Span>(8u64)
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        let raw = wire.view_of()
+
+        while b.step() {
+            out.clear()
+            let off: u64 = 0u64
+            while off < raw.len() {
+                let rem = raw[off..raw.len()]
+                match redblood.resp.parse_cmd_spans(rem, mut spans) {
+                    .CompleteResp { consumed } => {
+                        let _ = s.execute_spans(rem[0..consumed], spans, 0u64, mut out)
+                        off = off + consumed
+                    },
+                    _ => break,
+                }
+            }
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}
+
+/// Cached ZSet benchmark: 1000-member ZSet ZRANK + top-10 ZREVRANGE (O(log N) binary search + O(1) slice!).
+pub fn bench_zset_1k_rank_range(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    provide { std.sys.Clock.Fixed } {
+        let s = redblood.store.Store.new()
+        for i in 0..1000u64 {
+            let cmd = Vec.new<Vec<u8>>()
+            cmd.push(std.bytes.of_str("ZADD"))
+            cmd.push(std.bytes.of_str("lb"))
+            let sc = ""
+            std.text.push_u64(mut sc, (i * 37u64) % 1000u64)
+            cmd.push(std.bytes.of_str(sc))
+            let m = "player:"
+            std.text.push_u64(mut m, i)
+            cmd.push(std.bytes.of_str(m))
+            let _ = s.execute_at(cmd, 0u64)
+        }
+        let rank_cmd = Vec.new<Vec<u8>>()
+        rank_cmd.push(std.bytes.of_str("ZRANK"))
+        rank_cmd.push(std.bytes.of_str("lb"))
+        rank_cmd.push(std.bytes.of_str("player:500"))
+
+        let range_cmd = Vec.new<Vec<u8>>()
+        range_cmd.push(std.bytes.of_str("ZREVRANGE"))
+        range_cmd.push(std.bytes.of_str("lb"))
+        range_cmd.push(std.bytes.of_str("0"))
+        range_cmd.push(std.bytes.of_str("9"))
+
+        while b.step() {
+            let r1 = s.execute_at(rank_cmd, 0u64)
+            let r2 = s.execute_at(range_cmd, 0u64)
+            match r1.reply {
+                .Integer(n) => { acc = acc.wrapping_add(n.to_u64()) },
+                _ => (),
+            }
+            match r2.reply {
+                .Array(xs) => { acc = acc.wrapping_add(xs.len()) },
+                _ => (),
+            }
+        }
+    }
+    acc
+}

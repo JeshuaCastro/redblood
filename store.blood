@@ -1,0 +1,3658 @@
+namespace redblood.store
+
+pub struct ZItem {
+    pub member: Vec<u8>,
+    pub score: f64,
+}
+
+pub struct ZSetData {
+    pub scores: Map<Vec<u8>, f64>,
+    pub sorted: Vec<ZItem>,
+    pub dirty: bool,
+}
+
+fn ZSetData.new() -> ZSetData {
+    ZSetData {
+        scores: Map.new<Vec<u8>, f64>(),
+        sorted: Vec.new<ZItem>(),
+        dirty: false,
+    }
+}
+
+fn ZSetData.ensure_sorted(mut z: ZSetData) {
+    if !z.dirty {
+        return
+    }
+    z.sorted.clear()
+    z.sorted.reserve(z.scores.len())
+    z.scores.for_each { k, sc =>
+        z.sorted.push(ZItem { member: k.clone(), score: sc })
+    }
+    z.sorted.sort_unstable_by { a, b => zitem_cmp(a, b) }
+    z.dirty = false
+}
+
+pub enum EntryValue {
+    /// 0..16 byte string stored INLINE (24B enum, 0 heap mallocs!)
+    InlineStr { w0: u64, w1: u64, len: u8 },
+    /// Native 64-bit integer for zero-parse INCR/DECR counters (0 heap mallocs!)
+    Int(i64),
+    /// >= 17 byte string boxed (8B payload so EntryValue stays 24B!)
+    Str(Box<Vec<u8>>),
+    List(Box<std.VecDeque<Vec<u8>>>),
+    Hash(Box<Map<Vec<u8>, Vec<u8>>>),
+    Set(Box<Set<Vec<u8>>>),
+    ZSet(Box<ZSetData>),
+}
+
+@derive(std.Eq, Copy)
+pub enum EvictionPolicy {
+    NoEviction,
+    AllKeysLru,
+    VolatileLru,
+}
+
+pub fn EvictionPolicy.name(p: EvictionPolicy) -> str {
+    match p {
+        .NoEviction => "noeviction",
+        .AllKeysLru => "allkeys-lru",
+        .VolatileLru => "volatile-lru",
+    }
+}
+
+/// Compact 32-byte entry: 24-byte `EntryValue` + 8-byte packed `meta` (`has_expiry:1 | lru_ms:31 | approx_bytes:32`).
+pub struct Entry {
+    pub value: EntryValue,
+    pub meta: u64 = 0u64,
+}
+
+pub struct ExecResult {
+    pub reply: redblood.resp.Value,
+    pub mutated: bool,
+}
+
+pub struct Store {
+    /// Primary 1-DRAM-miss inline+arena storage (`InlineSegBucket4`: 128B single cache line, ~14.5 B/key ovh!).
+    pub kv: redblood.inline_table.InlineSegBucket4,
+    /// Side storage for complex collection keys (List, Hash, Set, ZSet) — 0 bytes allocated on string cache workloads!
+    pub entries: Map<redblood.compact.CompactKey, Entry>,
+    /// Side index holding ONLY keys with TTLs so active expiry is O(|expiries|), never O(|entries|).
+    pub expiries: Map<redblood.compact.CompactKey, u64>,
+    pub used_memory: u64,
+    pub max_memory: u64,
+    pub eviction_policy: EvictionPolicy,
+    pub evicted_keys: u64,
+    pub keyspace_hits: u64,
+    pub keyspace_misses: u64,
+    pub evict_cursor: u64,
+    pub total_commands: u64,
+    pub expired_keys: u64,
+}
+
+/// Hash of `key` in `s.kv`. `entries` and `expiries` are ordinary maps under the fixed seed.
+@inline(always)
+pub fn Store.hash_key(s: Store, key: [u8]) -> u64 {
+    redblood.compact.hash_key_seeded(key, s.kv.seed)
+}
+
+pub fn Store.new() -> Store {
+    Store.with_seed(redblood.compact.HashSeed.fixed())
+}
+
+pub fn Store.with_seed(seed: redblood.compact.HashSeed) -> Store {
+    Store {
+        kv: redblood.inline_table.InlineSegBucket4.with_seed(seed),
+        entries: Map.new<redblood.compact.CompactKey, Entry>(),
+        expiries: Map.new<redblood.compact.CompactKey, u64>(),
+        used_memory: 0u64,
+        max_memory: 0u64,
+        eviction_policy: EvictionPolicy.NoEviction,
+        evicted_keys: 0u64,
+        keyspace_hits: 0u64,
+        keyspace_misses: 0u64,
+        evict_cursor: 0u64,
+        total_commands: 0u64,
+        expired_keys: 0u64,
+    }
+}
+
+@inline
+pub fn Store.key_count(s: Store) -> u64 {
+    s.kv.len + s.entries.len()
+}
+
+pub fn Store.with_limits(max_memory: u64, policy: EvictionPolicy) -> Store {
+    let s = Store.new()
+    s.max_memory = max_memory
+    s.eviction_policy = policy
+    s
+}
+
+/// Construct compact inline or boxed string value (0 heap allocs for <= 16 bytes!).
+@inline
+pub fn make_str_value(val: [u8]) -> EntryValue {
+    let n = val.len()
+    if n <= redblood.compact.INLINE_CAP {
+        let (w0, w1) = redblood.compact.pack_u64_pair(val)
+        EntryValue.InlineStr { w0, w1, len: n.to_u8() }
+    } else {
+        EntryValue.Str(Box.new(val.to_vec()))
+    }
+}
+
+/// Construct compact inline or boxed string value from an owned `Vec<u8>`.
+@inline
+pub fn make_str_value_owned(move val: Vec<u8>) -> EntryValue {
+    let n = val.len()
+    if n <= redblood.compact.INLINE_CAP {
+        let (w0, w1) = redblood.compact.pack_u64_pair(val.view_of())
+        EntryValue.InlineStr { w0, w1, len: n.to_u8() }
+    } else {
+        EntryValue.Str(Box.new(move val))
+    }
+}
+
+/// Write a string-compatible `EntryValue` (`InlineStr` | `Int` | `Str`) as RESP2 bulk directly into `out`.
+/// Returns `true` if string-compatible, `false` on WRONGTYPE.
+@inline
+pub fn write_entry_str_bulk(val: EntryValue, mut out: std.bytes.Bytes) -> bool {
+    match val {
+        .InlineStr { w0, w1, len } => {
+            redblood.compact.write_inline_bulk(w0, w1, len, mut out)
+            true
+        },
+        .Int(n) => {
+            let tmp = Vec.with_capacity<u8>(24u64)
+            tmp.push_i64(n)
+            redblood.resp.write_bulk(tmp, mut out)
+            true
+        },
+        .Str(b) => {
+            redblood.resp.write_bulk(b.view().view_of(), mut out)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Extract a string-compatible `EntryValue` as owned `Vec<u8>`, or `.None` on WRONGTYPE.
+pub fn entry_str_to_vec(val: EntryValue) -> Option<Vec<u8>> {
+    match val {
+        .InlineStr { w0, w1, len } => {
+            let v = Vec.with_capacity<u8>(len.to_u64())
+            redblood.compact.push_u64_pair_vec(w0, w1, len, mut v)
+            Option.Some(move v)
+        },
+        .Int(n) => Option.Some(format_i64_bytes(n)),
+        .Str(b) => Option.Some(b.view().to_owned()),
+        _ => Option.None,
+    }
+}
+
+/// Length of a string-compatible `EntryValue`, or `.None` on WRONGTYPE.
+pub fn entry_str_len(val: EntryValue) -> Option<u64> {
+    match val {
+        .InlineStr { len, .. } => Option.Some(len.to_u64()),
+        .Int(n) => Option.Some(format_i64_bytes(n).len()),
+        .Str(b) => Option.Some(b.view().len()),
+        _ => Option.None,
+    }
+}
+
+/// Approximate memory footprint of an entry (compact 68B inline slot + any heap payload).
+@inline
+pub fn estimate_entry_bytes(key_len: u64, val: EntryValue) -> u64 {
+    let key_extra = if key_len <= redblood.compact.INLINE_CAP { 0u64 } else { key_len + 32u64 }
+    let payload = match val {
+        .InlineStr { .. } => 0u64,
+        .Int(_) => 0u64,
+        .Str(b) => b.view().len() + 32u64,
+        .List(bdq) => {
+            let d = bdq.view()
+            let acc: u64 = 64u64
+            for i in 0..d.len() {
+                if d.get(i) is .Some(v) { acc = acc + v.len() + 24u64 }
+            }
+            acc
+        },
+        .Hash(bh) => {
+            let h = bh.view()
+            let acc: u64 = 96u64
+            h.for_each { k, v => acc = acc + k.len() + v.len() + 48u64 }
+            acc
+        },
+        .Set(bst) => {
+            let st = bst.view()
+            let acc: u64 = 80u64
+            for item in st.items_view() { acc = acc + item.len() + 24u64 }
+            acc
+        },
+        .ZSet(bz) => {
+            let z = bz.view()
+            let acc: u64 = 128u64
+            z.scores.for_each { m, _ => acc = acc + m.len() + 48u64 }
+            acc
+        },
+    }
+    72u64 + key_extra + payload
+}
+
+@inline
+fn Store.sub_used_mem(mut s: Store, bytes: u64) {
+    if bytes >= s.used_memory {
+        s.used_memory = 0u64
+    } else {
+        s.used_memory = s.used_memory - bytes
+    }
+}
+
+/// Zero-allocation lookup of `key` in `s.entries`.
+@inline
+pub fn Store.find_entry_idx(s: Store, key: [u8]) -> Option<u64> {
+    let kh = redblood.compact.hash_key_bytes(key)
+    try {
+        Option.Some(s.entries.find(kh) { k => k.eq_slice(key) }?)
+    } catch {
+        std.NotFound => Option.None<u64>
+    }
+}
+
+/// Zero-allocation lookup of `key` in `s.expiries`.
+@inline
+pub fn Store.find_expiry_ms(s: Store, key: [u8]) -> Option<u64> {
+    if s.expiries.is_empty() {
+        return Option.None
+    }
+    let kh = redblood.compact.hash_key_bytes(key)
+    let found = try {
+        Option.Some(s.expiries.find(kh) { k => k.eq_slice(key) }?)
+    } catch {
+        std.NotFound => Option.None<u64>
+    }
+    match found {
+        .Some(ei) => Option.Some(s.expiries.values_view()[ei]),
+        .None => Option.None,
+    }
+}
+
+/// Look up expiry for an existing `CompactKey` (used by snapshot & dump_aof).
+@inline
+pub fn Store.get_expiry_for_key(s: Store, key: redblood.compact.CompactKey) -> Option<u64> {
+    if s.expiries.is_empty() {
+        return Option.None
+    }
+    s.expiries.lookup(key)
+}
+
+/// Delete a key from whichever tier (`kv` or `entries`) owns it + `expiries`, updating `used_memory`.
+fn Store.delete_any_accounting(mut s: Store, key: [u8]) -> bool {
+    let kh = s.hash_key(key)
+    if s.kv.del_accounting(key, kh) is .Some((old_b, had_exp)) {
+        s.sub_used_mem(old_b)
+        if had_exp {
+            s.clear_expiry_index(key)
+        }
+        return true
+    }
+    if !s.entries.is_empty() {
+        if s.remove_key_accounting(key).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Remove a key from `entries` and `expiries`, updating `used_memory`.
+fn Store.remove_key_accounting(mut s: Store, key: [u8]) -> Option<(Entry, Option<u64>)> {
+    let ck = redblood.compact.CompactKey.from_slice(key)
+    let got = s.entries.remove(ck)
+    if got is .Some(e) {
+        s.sub_used_mem(redblood.compact.meta_approx_bytes(e.meta))
+        let exp = if redblood.compact.meta_has_expiry(e.meta) {
+            s.expiries.remove(ck)
+        } else {
+            Option.None<u64>
+        }
+        Option.Some((move e, exp))
+    } else {
+        Option.None
+    }
+}
+
+/// Remove a `CompactKey` directly from both `kv`/`entries` and `expiries`, updating `used_memory`.
+fn Store.remove_compact_accounting(mut s: Store, ck: redblood.compact.CompactKey) {
+    let kv_bytes = ck.to_vec()
+    let kh = s.hash_key(kv_bytes)
+    if s.kv.del_accounting(kv_bytes, kh) is .Some((old_b, had_exp)) {
+        s.sub_used_mem(old_b)
+        if had_exp {
+            let _ = s.expiries.remove(ck)
+        }
+        return
+    }
+    if s.entries.remove(ck) is .Some(e) {
+        s.sub_used_mem(redblood.compact.meta_approx_bytes(e.meta))
+        if redblood.compact.meta_has_expiry(e.meta) {
+            let _ = s.expiries.remove(ck)
+        }
+    }
+}
+
+/// Enforce `max_memory` before allocating `incoming_bytes`.
+/// Returns `true` if space is available, `false` if OOM (`NoEviction` or nothing evictable).
+pub fn Store.ensure_memory(mut s: Store, incoming_bytes: u64, now: u64) -> bool {
+    if s.max_memory == 0u64 {
+        return true
+    }
+    if s.used_memory + incoming_bytes <= s.max_memory {
+        return true
+    }
+    let _ = s.active_expire_cycle_at(now)
+    if s.used_memory + incoming_bytes <= s.max_memory {
+        return true
+    }
+    let now_sec = now / 1000u64
+    match s.eviction_policy {
+        .NoEviction => false,
+        .AllKeysLru => {
+            while s.used_memory + incoming_bytes > s.max_memory {
+                if s.kv.len > 0u64 {
+                    if s.kv.sample_lru_victim(s.evict_cursor, now_sec) is .Some((victim, next_cur)) {
+                        s.evict_cursor = next_cur
+                        let _ = s.delete_any_accounting(victim)
+                        s.evicted_keys = s.evicted_keys + 1u64
+                        continue
+                    }
+                }
+                let n = s.entries.len()
+                if n == 0u64 {
+                    break
+                }
+                let sample = if n < 16u64 { n } else { 16u64 }
+                let best_idx: u64 = 0u64
+                let best_idle: u64 = 0u64
+                let has_best = false
+                let vals = s.entries.values_view()
+                for i in 0..sample {
+                    let idx = (s.evict_cursor + i) % n
+                    let idle = redblood.compact.meta_lru_idle_ms(vals[idx].meta, now)
+                    if !has_best || idle >= best_idle {
+                        best_idle = idle
+                        best_idx = idx
+                        has_best = true
+                    }
+                }
+                s.evict_cursor = (s.evict_cursor + sample) % n
+                let victim = s.entries.keys_view()[best_idx].clone()
+                s.remove_compact_accounting(victim)
+                s.evicted_keys = s.evicted_keys + 1u64
+            }
+            s.used_memory + incoming_bytes <= s.max_memory || s.key_count() == 0u64
+        },
+        .VolatileLru => {
+            while s.used_memory + incoming_bytes > s.max_memory {
+                let n = s.expiries.len()
+                if n == 0u64 {
+                    return false
+                }
+                let sample = if n < 16u64 { n } else { 16u64 }
+                let best_key = redblood.compact.CompactKey.Inline { w0: 0u64, w1: 0u64, len: 0u8 }
+                let best_idle: u64 = 0u64
+                let has_best = false
+                let ekeys = s.expiries.keys_view()
+                for i in 0..sample {
+                    let idx = (s.evict_cursor + i) % n
+                    let kb = ekeys[idx].to_vec()
+                    let kh = s.hash_key(kb)
+                    if s.kv.find_slot(kb, kh) is .Some(si) {
+                        let idle = s.kv.slot_idle_sec(si, now_sec) * 1000u64
+                        if !has_best || idle >= best_idle {
+                            best_idle = idle
+                            best_key = ekeys[idx].clone()
+                            has_best = true
+                        }
+                    } else {
+                        let found_ei = try { Option.Some(s.entries.index_of(ekeys[idx])?) } catch { std.NotFound => Option.None<u64> }
+                        if found_ei is .Some(ei) {
+                            let idle = redblood.compact.meta_lru_idle_ms(s.entries.values_view()[ei].meta, now)
+                            if !has_best || idle > best_idle {
+                                best_idle = idle
+                                best_key = ekeys[idx].clone()
+                                has_best = true
+                            }
+                        }
+                    }
+                }
+                s.evict_cursor = (s.evict_cursor + sample) % n
+                if !has_best {
+                    return false
+                }
+                s.remove_compact_accounting(best_key)
+                s.evicted_keys = s.evicted_keys + 1u64
+            }
+            true
+        },
+    }
+}
+
+fn oom_res() -> ExecResult {
+    err_res("OOM command not allowed when used memory > 'maxmemory'")
+}
+
+fn write_oom(mut out: std.bytes.Bytes) {
+    redblood.resp.write_error("OOM command not allowed when used memory > 'maxmemory'", mut out)
+}
+
+/// Unix time. Expiry times are saved to disk and sent by clients, so the monotonic clock, which
+/// restarts at every boot, is the wrong one here.
+@inline
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1000000u64
+}
+
+fn ok_res(move reply: redblood.resp.Value, mutated: bool) -> ExecResult {
+    ExecResult { reply: move reply, mutated }
+}
+
+fn err_res(msg: str) -> ExecResult {
+    ExecResult { reply: redblood.resp.err(msg), mutated: false }
+}
+
+fn wrong_type() -> ExecResult {
+    err_res("WRONGTYPE Operation against a key holding the wrong kind of value")
+}
+
+fn wrong_arity(cmd: str) -> ExecResult {
+    let s = "ERR wrong number of arguments for '"
+    s.push(cmd)
+    s.push("' command")
+    ExecResult { reply: redblood.resp.Value.Error(move s), mutated: false }
+}
+
+fn write_wrong_type(mut out: std.bytes.Bytes) {
+    redblood.resp.write_error("WRONGTYPE Operation against a key holding the wrong kind of value", mut out)
+}
+
+fn write_wrong_arity(cmd: str, mut out: std.bytes.Bytes) {
+    out.push_str("-ERR wrong number of arguments for '")
+    out.push_str(cmd)
+    out.push_str("' command\r\n")
+}
+
+fn format_i64_bytes(n: i64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(24u64)
+    v.push_i64(n)
+    v
+}
+
+/// A score as Redis prints it: shortest form, with `e+20` rather than `e20`.
+fn format_f64_bytes(x: f64) -> Vec<u8> {
+    let val = if x == 0.0f64 { 0.0f64 } else { x }
+    let s = ""
+    std.text.push_f64_shortest(mut s, val)
+    let bs = std.bytes.of_str(s)
+    if s.ends_with(".0") { return bs.view_of()[0..bs.len() - 2u64].to_vec() }
+    let out = Vec.with_capacity<u8>(bs.len() + 1u64)
+    for i in 0..bs.len() {
+        out.push(bs[i])
+        if bs[i] == 101u8 && i + 1u64 < bs.len() && bs[i + 1u64] != 45u8 && bs[i + 1u64] != 43u8 { out.push(43u8) }
+    }
+    // Redis writes a whole number out in full when that adds fewer than `digits + 7` zeros.
+    if out.contains(43u8) {
+        let full = expand_exponent(out.clone())
+        let zeros: u64 = 0u64
+        while full[full.len() - 1u64 - zeros] == 48u8 { zeros = zeros + 1u64 }
+        let digits = full.len() - zeros - (if full[0] == 45u8 { 1u64 } else { 0u64 })
+        if zeros < digits + 7u64 { return full }
+    }
+    out
+}
+
+/// A number as `INCRBYFLOAT` prints it: never with an exponent.
+fn format_f64_plain(x: f64) -> Vec<u8> {
+    let size = if x < 0.0f64 { 0.0f64 - x } else { x }
+    if size < 1.8e19f64 && size == size.to_u64().to_f64() {
+        let v = Vec.with_capacity<u8>(24u64)
+        if x < 0.0f64 { v.push(45u8) }
+        v.push_u64(size.to_u64())
+        return v
+    }
+    expand_exponent(format_f64_bytes(x))
+}
+
+/// Rewrites `1.5e+3` as `1500`.
+fn expand_exponent(move short: Vec<u8>) -> Vec<u8> {
+    let e_at = short.len()
+    for i in 0..short.len() { if short[i] == 101u8 { e_at = i } }
+    if e_at == short.len() { return short }
+    let digits = Vec.new<u8>()
+    let point: i64 = 0i64
+    let seen_point = false
+    let neg = short[0] == 45u8
+    for i in 0..e_at {
+        let b = short[i]
+        if b == 46u8 { seen_point = true } else if b != 45u8 {
+            digits.push(b)
+            if !seen_point { point = point + 1i64 }
+        }
+    }
+    let exp: i64 = 0i64
+    for i in e_at + 1u64..short.len() {
+        if short[i] >= 48u8 { exp = exp * 10i64 + (short[i] - 48u8).to_i64() }
+    }
+    point = if short[e_at + 1u64] == 45u8 { point - exp } else { point + exp }
+    let out = Vec.new<u8>()
+    if neg { out.push(45u8) }
+    if point <= 0i64 {
+        out.push(48u8)
+        out.push(46u8)
+        for _ in point..0i64 { out.push(48u8) }
+    }
+    for i in 0..digits.len() {
+        if point > 0i64 && i.to_i64() == point { out.push(46u8) }
+        out.push(digits[i])
+    }
+    for _ in digits.len().to_i64()..point { out.push(48u8) }
+    out
+}
+
+/// Accepts only the form an integer prints as, like Redis: no `+`, no leading zeros, no `-0`.
+/// `INCR` on "007" must fail rather than quietly rewrite the value.
+@inline
+fn parse_i64_arg(arg: [u8]) -> Option<i64> {
+    if arg.len() == 0u64 { return Option.None }
+    let first: u64 = if arg[0] == 45u8 { 1u64 } else { 0u64 }
+    if arg[0] == 43u8 || (first < arg.len() && arg[first] == 48u8 && arg.len() > 1u64) { return Option.None }
+    try {
+        Option.Some(std.num.parse_i64_bytes(arg)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow => Option.None
+    }
+}
+
+fn parse_f64_arg(arg: [u8]) -> Option<f64> {
+    try {
+        let v = std.num.parse_f64_bytes(arg)?
+        if v != v {
+            Option.None
+        } else {
+            Option.Some(v)
+        }
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+}
+
+@inline
+fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > 9223372036854775807i64 - b {
+        return Option.None
+    }
+    if b < 0i64 && a < (-9223372036854775807i64 - 1i64) - b {
+        return Option.None
+    }
+    Option.Some(a + b)
+}
+
+const MAX_EXPIRY_MS: u64 = 9223372036854775807u64
+
+/// Overflow-safe TTL deadline calculation (`now + ttl * mult`). Prevents server trap on huge TTLs.
+@inline
+fn compute_expiry_ms(now: u64, ttl: i64, mult: u64) -> Option<u64> {
+    if ttl <= 0i64 {
+        return Option.None
+    }
+    let u = ttl.to_u64()
+    if u > MAX_EXPIRY_MS / mult { return Option.None }
+    let delta = u * mult
+    if now > MAX_EXPIRY_MS - delta { return Option.None }
+    Option.Some(now + delta)
+}
+
+@inline
+fn is_expired_at(expires_at_ms: Option<u64>, now: u64) -> bool {
+    match expires_at_ms {
+        .Some(ts) => now >= ts,
+        .None => false,
+    }
+}
+
+/// Zero-allocation O(1) move-out of an `Entry.value` for in-place mutation inside `with_value_mut`.
+@inline
+fn swap_out_val(mut entry: Entry) -> EntryValue {
+    std.mem.replace(mut entry.value, EntryValue.Int(0i64))
+}
+
+@inline
+fn Store.clear_expiry_index(mut s: Store, key: [u8]) {
+    if !s.expiries.is_empty() {
+        let ck = redblood.compact.CompactKey.from_slice(key)
+        let _ = s.expiries.remove(ck)
+    }
+}
+
+/// Fast single-check expiry purge across both `kv` and `entries`. O(1) single-branch no-op when `expiries` is empty!
+@inline
+fn Store.purge_if_expired(mut s: Store, key: [u8], now: u64) -> bool {
+    if s.expiries.is_empty() {
+        return false
+    }
+    let expired = match s.find_expiry_ms(key) {
+        .Some(ts) => now >= ts,
+        .None => false,
+    }
+    if expired {
+        let _ = s.delete_any_accounting(key)
+        s.expired_keys = s.expired_keys + 1u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Look up live slot index in `s.kv` (string/int primary tier). Purges if expired.
+@inline
+fn Store.lookup_live_kv_idx(mut s: Store, key: [u8], key_hash: u64, now: u64) -> Option<u64> {
+    let .Some(idx) = s.kv.find_slot(key, key_hash) else {
+        return Option.None
+    }
+    if !s.expiries.is_empty() && s.kv.slot_has_expiry(idx) {
+        if s.find_expiry_ms(key) is .Some(ts) {
+            if now >= ts {
+                let _ = s.delete_any_accounting(key)
+                s.expired_keys = s.expired_keys + 1u64
+                return Option.None
+            }
+        }
+    }
+    Option.Some(idx)
+}
+
+/// Look up live entry index in `s.entries` (complex collections tier). Purges if expired.
+@inline
+fn Store.lookup_live_idx(mut s: Store, key: [u8], now: u64) -> Option<u64> {
+    if s.entries.is_empty() {
+        return Option.None
+    }
+    let .Some(idx) = s.find_entry_idx(key) else {
+        return Option.None
+    }
+    if !s.expiries.is_empty() && redblood.compact.meta_has_expiry(s.entries.values_view()[idx].meta) {
+        if s.find_expiry_ms(key) is .Some(ts) {
+            if now >= ts {
+                let _ = s.remove_key_accounting(key)
+                s.expired_keys = s.expired_keys + 1u64
+                return Option.None
+            }
+        }
+    }
+    Option.Some(idx)
+}
+
+/// Check if `key` is live in EITHER `s.kv` or `s.entries`.
+@inline
+fn Store.is_live_any(mut s: Store, key: [u8], now: u64) -> bool {
+    let kh = s.hash_key(key)
+    if s.lookup_live_kv_idx(key, kh, now).is_some() {
+        return true
+    }
+    s.lookup_live_idx(key, now).is_some()
+}
+
+/// Remove an entry (from either `kv` or `entries`) if present and not expired.
+fn Store.take_live_with_exp(mut s: Store, key: [u8], now: u64) -> Option<(EntryValue, Option<u64>)> {
+    let _ = s.purge_if_expired(key, now)
+    let kh = s.hash_key(key)
+    if s.kv.find_slot(key, kh) is .Some(idx) {
+        let val = match s.kv.slot_as_int(idx) {
+            .Some(n) => EntryValue.Int(n),
+            .None => make_str_value_owned(s.kv.slot_val_to_vec(idx)),
+        }
+        let exp: Option<u64> = Option.None
+        if s.kv.del_accounting(key, kh) is .Some((old_b, had_exp)) {
+            s.sub_used_mem(old_b)
+            if had_exp {
+                let ck = redblood.compact.CompactKey.from_slice(key)
+                exp = s.expiries.remove(ck)
+            }
+        }
+        return Option.Some((move val, exp))
+    }
+    if !s.entries.is_empty() {
+        if s.remove_key_accounting(key) is .Some((e, exp)) {
+            return Option.Some((move e.value, exp))
+        }
+    }
+    Option.None
+}
+
+pub fn Store.lookup_live_idx_pub(mut s: Store, key: [u8], now: u64) -> Option<u64> {
+    s.lookup_live_idx(key, now)
+}
+
+/// Direct `MGET` helper: writes string value from `kv` (or `NullBulk` on missing / non-string).
+pub fn Store.write_mget_key_pub(mut s: Store, key: [u8], now: u64, mut out: std.bytes.Bytes) {
+    let kh = s.hash_key(key)
+    match s.lookup_live_kv_idx(key, kh, now) {
+        .Some(idx) => s.kv.write_slot_resp(idx, mut out),
+        .None => redblood.resp.write_null_bulk(mut out),
+    }
+}
+
+pub fn Store.take_live_pub(mut s: Store, key: [u8], now: u64) -> Option<(EntryValue, Option<u64>)> {
+    s.take_live_with_exp(key, now)
+}
+
+pub fn Store.put_entry_pub(mut s: Store, move key: Vec<u8>, move val: EntryValue, exp: Option<u64>, now: u64) {
+    s.put_entry_exp(redblood.compact.CompactKey.from_vec(move key), move val, exp, now)
+}
+
+fn Store.put_str_kv(mut s: Store, key: [u8], val: [u8], exp: Option<u64>, now: u64) {
+    if !s.entries.is_empty() {
+        let _ = s.remove_key_accounting(key)
+    }
+    let kh = s.hash_key(key)
+    let flags = (if exp.is_some() { redblood.inline_table.SET_FLAG_EXPIRY } else { 0u8 })
+        | (if s.max_memory == 0u64 { redblood.inline_table.SET_FLAG_ALLOW_INLINE } else { 0u8 })
+    let (old_b, new_b, had_exp) = s.kv.set_str_accounting(key, kh, val, now / 1000u64, flags)
+    s.sub_used_mem(old_b)
+    s.used_memory = s.used_memory + new_b
+    if exp is .Some(ts) {
+        s.expiries.insert(redblood.compact.CompactKey.from_slice(key), ts)
+    } else if had_exp {
+        s.clear_expiry_index(key)
+    }
+}
+
+fn Store.put_int_kv(mut s: Store, key: [u8], val: i64, exp: Option<u64>, now: u64) {
+    if !s.entries.is_empty() {
+        let _ = s.remove_key_accounting(key)
+    }
+    let kh = s.hash_key(key)
+    let flags = (if exp.is_some() { redblood.inline_table.SET_FLAG_EXPIRY } else { 0u8 })
+        | (if s.max_memory == 0u64 { redblood.inline_table.SET_FLAG_ALLOW_INLINE } else { 0u8 })
+    let (old_b, new_b, had_exp) = s.kv.set_int_accounting(key, kh, val, now / 1000u64, flags)
+    s.sub_used_mem(old_b)
+    s.used_memory = s.used_memory + new_b
+    if exp is .Some(ts) {
+        s.expiries.insert(redblood.compact.CompactKey.from_slice(key), ts)
+    } else if had_exp {
+        s.clear_expiry_index(key)
+    }
+}
+
+fn Store.put_entry_exp(mut s: Store, move ck: redblood.compact.CompactKey, move val: EntryValue, exp: Option<u64>, now: u64) {
+    // Route string/int values into primary `PackedArenaSwiss` tier automatically!
+    match move val {
+        .Int(n) => {
+            let kb = ck.to_vec()
+            s.put_int_kv(kb, n, exp, now)
+            return
+        },
+        .InlineStr { w0, w1, len } => {
+            let kb = ck.to_vec()
+            let vb = Vec.with_capacity<u8>(len.to_u64())
+            redblood.compact.push_u64_pair_vec(w0, w1, len, mut vb)
+            s.put_str_kv(kb, vb, exp, now)
+            return
+        },
+        .Str(b) => {
+            let kb = ck.to_vec()
+            s.put_str_kv(kb, b.view().view_of(), exp, now)
+            return
+        },
+        complex_val => {
+            // Complex collection (List/Hash/Set/ZSet): ensure disjoint from `s.kv`!
+            let kb = ck.to_vec()
+            let kh = s.hash_key(kb)
+            if s.kv.del_accounting(kb, kh) is .Some((old_b, _)) {
+                s.sub_used_mem(old_b)
+            }
+            let bytes = estimate_entry_bytes(ck.len(), complex_val)
+            let found_old = try { Option.Some(s.entries.index_of(ck)?) } catch { std.NotFound => Option.None<u64> }
+            if found_old is .Some(old_idx) {
+                s.sub_used_mem(redblood.compact.meta_approx_bytes(s.entries.values_view()[old_idx].meta))
+            }
+            let meta = redblood.compact.pack_meta(exp.is_some(), now, bytes)
+            s.used_memory = s.used_memory + bytes
+            if exp is .Some(ts) {
+                s.expiries.insert(ck.clone(), ts)
+            } else if !s.expiries.is_empty() {
+                let _ = s.expiries.remove(ck)
+            }
+            s.entries.insert(move ck, Entry { value: move complex_val, meta })
+        },
+    }
+}
+
+/// O(|expiries|) active expiry sweep across both `kv` and `entries` (O(1) instant skip when no keys have TTLs!).
+pub fn Store.active_expire_cycle_at(mut s: Store, now: u64) -> u64 {
+    if s.expiries.is_empty() {
+        return 0u64
+    }
+    let doomed = Vec.new<redblood.compact.CompactKey>()
+    s.expiries.for_each { k, ts =>
+        if now >= ts {
+            doomed.push(k.clone())
+        }
+    }
+    let removed = doomed.len()
+    for k in move doomed {
+        let _ = s.expiries.remove(k)
+        let kb = k.to_vec()
+        let kh = s.hash_key(kb)
+        if s.kv.del_accounting(kb, kh) is .Some((old_b, _)) {
+            s.sub_used_mem(old_b)
+        } else if s.entries.remove(k) is .Some(e) {
+            s.sub_used_mem(redblood.compact.meta_approx_bytes(e.meta))
+        }
+    }
+    s.expired_keys = s.expired_keys + removed
+    removed
+}
+
+pub fn Store.active_expire_cycle(mut s: Store) -> u64 needs { std.sys.Clock } {
+    s.active_expire_cycle_at(now_ms())
+}
+
+fn normalize_index(idx: i64, len: u64) -> i64 {
+    let ilen = len.to_i64()
+    if idx < 0i64 { ilen + idx } else { idx }
+}
+
+fn zitem_cmp(a: ZItem, b: ZItem) -> std.Ordering {
+    if a.score < b.score {
+        std.Ordering.Less
+    } else if a.score > b.score {
+        std.Ordering.Greater
+    } else {
+        std.bytes.cmp(a.member, b.member)
+    }
+}
+
+@derive(Copy)
+struct ScoreBound {
+    val: f64,
+    exclusive: bool,
+}
+
+fn parse_score_bound(arg: [u8]) -> Option<ScoreBound> {
+    if arg.len() == 0u64 {
+        return Option.None
+    }
+    let excl = arg[0] == 40u8
+    let slice = if excl { arg[1..arg.len()] } else { arg }
+    while slice.len() > 0u64 && slice[0] == 32u8 { slice = slice[1..slice.len()] }
+    match parse_f64_arg(slice) {
+        .Some(v) => Option.Some(ScoreBound { val: v, exclusive: excl }),
+        .None => Option.None,
+    }
+}
+
+fn score_in_bounds(score: f64, lo: ScoreBound, hi: ScoreBound) -> bool {
+    let ok_lo = if lo.exclusive { score > lo.val } else { score >= lo.val }
+    let ok_hi = if hi.exclusive { score < hi.val } else { score <= hi.val }
+    ok_lo && ok_hi
+}
+
+// ============================================================================
+// ZERO-ALLOCATION DIRECT-TO-BYTES FAST PATH (`execute_spans`)
+// Used by the TCP event loop & hot benchmarks: 0 mallocs on GET / SET overwrite / INCR / PING / HGET / ZSCORE!
+// ============================================================================
+
+/// Pre-hashed, zero-allocation `GET` fast path via fused single-pass NEON `PackedArenaSwiss`!
+@inline(always)
+@overflow(wrap)
+pub fn Store.exec_fast_get_hoisted(mut s: Store, key: [u8], key_hash: u64, now: u64, has_exp: bool, mut out: std.bytes.Bytes) {
+    let update_lru = s.max_memory > 0u64
+    let now_sec = if update_lru { now / 1000u64 } else { 0u64 }
+    let flags = (if has_exp { redblood.compact_table.GET_FLAG_HAS_EXP } else { 0u8 })
+        | (if update_lru { redblood.compact_table.GET_FLAG_UPDATE_LRU } else { 0u8 })
+    let (status, idx) = s.kv.fast_get_resp(key, key_hash, flags, now_sec, mut out)
+    if status == 1u8 {
+        s.keyspace_hits = s.keyspace_hits + 1u64
+        return
+    }
+    if status == 2u8 {
+        if s.find_expiry_ms(key) is .Some(ts) {
+            if now >= ts {
+                let _ = s.delete_any_accounting(key)
+                s.expired_keys = s.expired_keys + 1u64
+                s.keyspace_misses = s.keyspace_misses + 1u64
+                redblood.resp.write_null_bulk(mut out)
+                return
+            }
+        }
+        s.keyspace_hits = s.keyspace_hits + 1u64
+        if update_lru {
+            s.kv.slot_touch_lru(idx, now_sec)
+        }
+        s.kv.write_slot_resp(idx, mut out)
+        return
+    }
+    if !s.entries.is_empty() {
+        if s.lookup_live_idx(key, now).is_some() {
+            write_wrong_type(mut out)
+            return
+        }
+    }
+    s.keyspace_misses = s.keyspace_misses + 1u64
+    redblood.resp.write_null_bulk(mut out)
+}
+
+/// Pre-hashed `SET k v` with pre-divided `now_sec` (eliminates hardware `udiv` per command!).
+@inline(always)
+@overflow(wrap)
+pub fn Store.exec_fast_set_quiet_sec(mut s: Store, key: [u8], key_hash: u64, val: [u8], now: u64, now_sec: u64, has_exp: bool) -> bool {
+    if !s.entries.is_empty() {
+        let _ = s.remove_key_accounting(key)
+    }
+    if s.max_memory > 0u64 {
+        let hdr_new = if key.len() < 128u64 && val.len() < 128u64 { 2u64 } else { 9u64 }
+        let need_b = hdr_new + key.len() + val.len() + 16u64
+        let old_est = match s.kv.find_slot(key, key_hash) {
+            .Some(idx) => s.kv.slot_approx_bytes(idx),
+            .None => 0u64,
+        }
+        if need_b > old_est {
+            if !s.ensure_memory(need_b - old_est, now) {
+                return false
+            }
+        }
+    }
+    let flags = if s.max_memory == 0u64 { redblood.inline_table.SET_FLAG_ALLOW_INLINE } else { 0u8 }
+    let (old_b, new_b, had_exp) = s.kv.set_str_accounting(key, key_hash, val, now_sec, flags)
+    s.sub_used_mem(old_b)
+    s.used_memory = s.used_memory + new_b
+    // `has_exp` was sampled before the run and misses a TTL set earlier in it; the slot flag is exact.
+    if had_exp {
+        s.clear_expiry_index(key)
+    }
+    true
+}
+
+/// Pre-hashed `SET k v` via `PackedArenaSwiss` (0 allocs on in-place overwrite, ~21-33 B/key overhead!).
+@inline
+@overflow(wrap)
+pub fn Store.exec_fast_set_quiet(mut s: Store, key: [u8], key_hash: u64, val: [u8], now: u64, has_exp: bool) -> bool {
+    s.exec_fast_set_quiet_sec(key, key_hash, val, now, now / 1000u64, has_exp)
+}
+
+/// Pre-hashed, zero-allocation `GET` fast path: 1 NEON SIMD probe, 0 re-hashing, 0 allocs!
+@inline
+@overflow(wrap)
+pub fn Store.exec_fast_get(mut s: Store, key: [u8], key_hash: u64, now: u64, mut out: std.bytes.Bytes) {
+    s.total_commands = s.total_commands + 1u64
+    let has_exp = !s.expiries.is_empty()
+    s.exec_fast_get_hoisted(key, key_hash, now, has_exp, mut out)
+}
+
+/// Pre-hashed, zero-allocation `SET k v` fast path!
+@inline
+@overflow(wrap)
+pub fn Store.exec_fast_set(mut s: Store, key: [u8], key_hash: u64, val: [u8], now: u64, mut out: std.bytes.Bytes) -> bool {
+    s.total_commands = s.total_commands + 1u64
+    let has_exp = !s.expiries.is_empty()
+    if s.exec_fast_set_quiet(key, key_hash, val, now, has_exp) {
+        redblood.resp.write_ok(mut out)
+        true
+    } else {
+        write_oom(mut out)
+        false
+    }
+}
+
+/// Pre-hashed, zero-allocation `INCR k` fast path (in-place `KIND_ARENA_INT` = 0 parsing, 0 allocs)!
+@inline
+pub fn Store.exec_fast_incr(mut s: Store, key: [u8], key_hash: u64, now: u64, mut out: std.bytes.Bytes) -> bool {
+    s.total_commands = s.total_commands + 1u64
+    s.fast_incrby_hashed(key, key_hash, 1i64, now, mut out)
+}
+
+/// Zero-allocation in-place INCR/DECR/INCRBY fast path inside `PackedArenaSwiss`!
+fn Store.fast_incrby_hashed(mut s: Store, key: [u8], key_hash: u64, delta: i64, now: u64, mut out: std.bytes.Bytes) -> bool {
+    match s.lookup_live_kv_idx(key, key_hash, now) {
+        .Some(idx) => {
+            match s.kv.slot_as_int(idx) {
+                .Some(cur) => match checked_add_i64(cur, delta) {
+                    .None => {
+                        redblood.resp.write_error("ERR increment or decrement would overflow", mut out)
+                        false
+                    },
+                    .Some(next) => {
+                        s.kv.update_int_slot(idx, next, now / 1000u64)
+                        redblood.resp.write_int(next, mut out)
+                        true
+                    },
+                },
+                .None => {
+                    let cur_vec = s.kv.slot_val_to_vec(idx)
+                    match parse_i64_arg(cur_vec) {
+                        .None => {
+                            redblood.resp.write_error("ERR value is not an integer or out of range", mut out)
+                            false
+                        },
+                        .Some(cur) => match checked_add_i64(cur, delta) {
+                            .None => {
+                                redblood.resp.write_error("ERR increment or decrement would overflow", mut out)
+                                false
+                            },
+                            .Some(next) => {
+                                let had_exp = s.kv.slot_has_expiry(idx)
+                                let flags = (if had_exp { redblood.inline_table.SET_FLAG_EXPIRY } else { 0u8 })
+                                    | (if s.max_memory == 0u64 { redblood.inline_table.SET_FLAG_ALLOW_INLINE } else { 0u8 })
+                                let (old_b, new_b, _) = s.kv.set_int_accounting(key, key_hash, next, now / 1000u64, flags)
+                                s.sub_used_mem(old_b)
+                                s.used_memory = s.used_memory + new_b
+                                redblood.resp.write_int(next, mut out)
+                                true
+                            },
+                        },
+                    }
+                },
+            }
+        },
+        .None => {
+            if !s.entries.is_empty() && s.lookup_live_idx(key, now).is_some() {
+                write_wrong_type(mut out)
+                return false
+            }
+            let new_b = (if key.len() < 128u64 { 2u64 } else { 9u64 }) + key.len() + 24u64
+            if s.max_memory > 0u64 && !s.ensure_memory(new_b, now) {
+                write_oom(mut out)
+                return false
+            }
+            let flags = if s.max_memory == 0u64 { redblood.inline_table.SET_FLAG_ALLOW_INLINE } else { 0u8 }
+            let (old_b, added_b, _) = s.kv.set_int_accounting(key, key_hash, delta, now / 1000u64, flags)
+            s.sub_used_mem(old_b)
+            s.used_memory = s.used_memory + added_b
+            redblood.resp.write_int(delta, mut out)
+            true
+        },
+    }
+}
+
+fn Store.fast_incrby(mut s: Store, key: [u8], delta: i64, now: u64, mut out: std.bytes.Bytes) -> bool {
+    let kh = s.hash_key(key)
+    s.fast_incrby_hashed(key, kh, delta, now, mut out)
+}
+
+/// Execute a parsed command directly from `(buf, spans)` into `out` with cached timestamp `now`.
+/// Returns `true` if the command mutated state (needs AOF append).
+pub fn Store.execute_spans(
+    mut s: Store,
+    buf: [u8],
+    spans: [redblood.resp.Span],
+    now: u64,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Clock } {
+    let argc = spans.len()
+    if argc == 0u64 {
+        redblood.resp.write_error("ERR empty command", mut out)
+        return false
+    }
+    s.total_commands = s.total_commands + 1u64
+    let cmd = buf[spans[0].start..spans[0].end]
+    let lead = redblood.resp.first_upper_byte(cmd)
+
+    // Jump-table fast paths for the hottest Redis commands (zero allocations!)
+    if lead == 71u8 {
+        // 'G': GET
+        if redblood.resp.eq3_upper(cmd, 71u8, 69u8, 84u8) {
+            if argc != 2u64 {
+                write_wrong_arity("get", mut out)
+                return false
+            }
+            let key = buf[spans[1].start..spans[1].end]
+            let kh = s.hash_key(key)
+            let has_exp = !s.expiries.is_empty()
+            s.exec_fast_get_hoisted(key, kh, now, has_exp, mut out)
+            return false
+        }
+    } else if lead == 83u8 {
+        // 'S': simple 3-arg SET fast path (in-place overwrite = 0 allocs!)
+        if argc == 3u64 && redblood.resp.eq3_upper(cmd, 83u8, 69u8, 84u8) {
+            let key = buf[spans[1].start..spans[1].end]
+            let val = buf[spans[2].start..spans[2].end]
+            let kh = s.hash_key(key)
+            let has_exp = !s.expiries.is_empty()
+            if s.exec_fast_set_quiet(key, kh, val, now, has_exp) {
+                redblood.resp.write_ok(mut out)
+                return true
+            } else {
+                write_oom(mut out)
+                return false
+            }
+        }
+        if argc == 2u64 && redblood.resp.ascii_upper_eq(cmd, "STRLEN") {
+            let key = buf[spans[1].start..spans[1].end]
+            let kh = s.hash_key(key)
+            match s.lookup_live_kv_idx(key, kh, now) {
+                .Some(idx) => redblood.resp.write_int(s.kv.slot_val_len(idx).to_i64(), mut out),
+                .None => {
+                    if !s.entries.is_empty() && s.lookup_live_idx(key, now).is_some() {
+                        write_wrong_type(mut out)
+                    } else {
+                        redblood.resp.write_int(0i64, mut out)
+                    }
+                },
+            }
+            return false
+        }
+        if argc == 2u64 && redblood.resp.ascii_upper_eq(cmd, "SCARD") {
+            let key = buf[spans[1].start..spans[1].end]
+            let kh = s.hash_key(key)
+            if s.lookup_live_kv_idx(key, kh, now).is_some() {
+                write_wrong_type(mut out)
+                return false
+            }
+            match s.lookup_live_idx(key, now) {
+                .None => redblood.resp.write_int(0i64, mut out),
+                .Some(idx) => {
+                    let vals = s.entries.values_view()
+                    match vals[idx].value {
+                        .Set(st) => redblood.resp.write_int(st.view().len().to_i64(), mut out),
+                        _ => write_wrong_type(mut out),
+                    }
+                },
+            }
+            return false
+        }
+    } else if lead == 73u8 {
+        // 'I': INCR / INCRBY in-place fast path (0 allocs on existing key!)
+        if argc == 2u64 && redblood.resp.eq4_upper(cmd, 73u8, 78u8, 67u8, 82u8) {
+            let key = buf[spans[1].start..spans[1].end]
+            return s.fast_incrby(key, 1i64, now, mut out)
+        }
+        if argc == 3u64 && redblood.resp.ascii_upper_eq(cmd, "INCRBY") {
+            let key = buf[spans[1].start..spans[1].end]
+            let .Some(delta) = parse_i64_arg(buf[spans[2].start..spans[2].end]) else {
+                redblood.resp.write_error("ERR value is not an integer or out of range", mut out)
+                return false
+            }
+            return s.fast_incrby(key, delta, now, mut out)
+        }
+    } else if lead == 68u8 {
+        // 'D': DECR / DECRBY / DEL
+        if argc == 2u64 && redblood.resp.ascii_upper_eq(cmd, "DECR") {
+            let key = buf[spans[1].start..spans[1].end]
+            return s.fast_incrby(key, -1i64, now, mut out)
+        }
+        if argc >= 2u64 && (redblood.resp.ascii_upper_eq(cmd, "DEL") || redblood.resp.ascii_upper_eq(cmd, "UNLINK")) {
+            let removed: i64 = 0i64
+            for i in 1..argc {
+                let k = buf[spans[i].start..spans[i].end]
+                if s.is_live_any(k, now) {
+                    if s.delete_any_accounting(k) {
+                        removed = removed + 1i64
+                    }
+                }
+            }
+            redblood.resp.write_int(removed, mut out)
+            return removed > 0i64
+        }
+    } else if lead == 80u8 {
+        // 'P': PING
+        if redblood.resp.eq4_upper(cmd, 80u8, 73u8, 78u8, 71u8) {
+            if argc == 1u64 {
+                redblood.resp.write_pong(mut out)
+                return false
+            }
+            if argc == 2u64 {
+                redblood.resp.write_bulk(buf[spans[1].start..spans[1].end], mut out)
+                return false
+            }
+            write_wrong_arity("ping", mut out)
+            return false
+        }
+    } else if lead == 69u8 {
+        // 'E': EXISTS / ECHO
+        if argc >= 2u64 && redblood.resp.ascii_upper_eq(cmd, "EXISTS") {
+            let count: i64 = 0i64
+            for i in 1..argc {
+                if s.is_live_any(buf[spans[i].start..spans[i].end], now) {
+                    count = count + 1i64
+                }
+            }
+            redblood.resp.write_int(count, mut out)
+            return false
+        }
+        if argc == 2u64 && redblood.resp.ascii_upper_eq(cmd, "ECHO") {
+            redblood.resp.write_bulk(buf[spans[1].start..spans[1].end], mut out)
+            return false
+        }
+    } else if lead == 77u8 {
+        // 'M': MGET zero-alloc direct encode
+        if argc >= 2u64 && redblood.resp.ascii_upper_eq(cmd, "MGET") {
+            redblood.resp.write_array_len(argc - 1u64, mut out)
+            for i in 1..argc {
+                let key = buf[spans[i].start..spans[i].end]
+                s.write_mget_key_pub(key, now, mut out)
+            }
+            return false
+        }
+    } else if lead == 72u8 {
+        // 'H': HGET / HLEN / HEXISTS zero-alloc
+        if argc == 3u64 && redblood.resp.ascii_upper_eq(cmd, "HGET") {
+            let key = buf[spans[1].start..spans[1].end]
+            let field = buf[spans[2].start..spans[2].end]
+            if s.lookup_live_kv_idx(key, s.hash_key(key), now).is_some() {
+                write_wrong_type(mut out)
+                return false
+            }
+            match s.lookup_live_idx(key, now) {
+                .None => redblood.resp.write_null_bulk(mut out),
+                .Some(idx) => {
+                    let vals = s.entries.values_view()
+                    match vals[idx].value {
+                        .Hash(h) => match h.view().index_of_slice_opt(field) {
+                            .Some(fi) => redblood.resp.write_bulk(h.view().values_view()[fi], mut out),
+                            .None => redblood.resp.write_null_bulk(mut out),
+                        },
+                        _ => write_wrong_type(mut out),
+                    }
+                },
+            }
+            return false
+        }
+        if argc == 2u64 && redblood.resp.ascii_upper_eq(cmd, "HLEN") {
+            let key = buf[spans[1].start..spans[1].end]
+            if s.lookup_live_kv_idx(key, s.hash_key(key), now).is_some() {
+                write_wrong_type(mut out)
+                return false
+            }
+            match s.lookup_live_idx(key, now) {
+                .None => redblood.resp.write_int(0i64, mut out),
+                .Some(idx) => {
+                    let vals = s.entries.values_view()
+                    match vals[idx].value {
+                        .Hash(h) => redblood.resp.write_int(h.view().len().to_i64(), mut out),
+                        _ => write_wrong_type(mut out),
+                    }
+                },
+            }
+            return false
+        }
+        if argc == 3u64 && redblood.resp.ascii_upper_eq(cmd, "HEXISTS") {
+            let key = buf[spans[1].start..spans[1].end]
+            let field = buf[spans[2].start..spans[2].end]
+            if s.lookup_live_kv_idx(key, s.hash_key(key), now).is_some() {
+                write_wrong_type(mut out)
+                return false
+            }
+            match s.lookup_live_idx(key, now) {
+                .None => redblood.resp.write_int(0i64, mut out),
+                .Some(idx) => {
+                    let vals = s.entries.values_view()
+                    match vals[idx].value {
+                        .Hash(h) => {
+                            let has = h.view().index_of_slice_opt(field).is_some()
+                            redblood.resp.write_int(if has { 1i64 } else { 0i64 }, mut out)
+                        },
+                        _ => write_wrong_type(mut out),
+                    }
+                },
+            }
+            return false
+        }
+    } else if lead == 76u8 {
+        // 'L': LLEN zero-alloc
+        if argc == 2u64 && redblood.resp.ascii_upper_eq(cmd, "LLEN") {
+            let key = buf[spans[1].start..spans[1].end]
+            if s.lookup_live_kv_idx(key, s.hash_key(key), now).is_some() {
+                write_wrong_type(mut out)
+                return false
+            }
+            match s.lookup_live_idx(key, now) {
+                .None => redblood.resp.write_int(0i64, mut out),
+                .Some(idx) => {
+                    let vals = s.entries.values_view()
+                    match vals[idx].value {
+                        .List(d) => redblood.resp.write_int(d.view().len().to_i64(), mut out),
+                        _ => write_wrong_type(mut out),
+                    }
+                },
+            }
+            return false
+        }
+    } else if lead == 90u8 {
+        // 'Z': ZCARD / ZSCORE zero-alloc
+        if argc == 2u64 && redblood.resp.ascii_upper_eq(cmd, "ZCARD") {
+            let key = buf[spans[1].start..spans[1].end]
+            if s.lookup_live_kv_idx(key, s.hash_key(key), now).is_some() {
+                write_wrong_type(mut out)
+                return false
+            }
+            match s.lookup_live_idx(key, now) {
+                .None => redblood.resp.write_int(0i64, mut out),
+                .Some(idx) => {
+                    let vals = s.entries.values_view()
+                    match vals[idx].value {
+                        .ZSet(z) => redblood.resp.write_int(z.view().scores.len().to_i64(), mut out),
+                        _ => write_wrong_type(mut out),
+                    }
+                },
+            }
+            return false
+        }
+        if argc == 3u64 && redblood.resp.ascii_upper_eq(cmd, "ZSCORE") {
+            let key = buf[spans[1].start..spans[1].end]
+            let member = buf[spans[2].start..spans[2].end]
+            if s.lookup_live_kv_idx(key, s.hash_key(key), now).is_some() {
+                write_wrong_type(mut out)
+                return false
+            }
+            match s.lookup_live_idx(key, now) {
+                .None => redblood.resp.write_null_bulk(mut out),
+                .Some(idx) => {
+                    let vals = s.entries.values_view()
+                    match vals[idx].value {
+                        .ZSet(z) => match z.view().scores.index_of_slice_opt(member) {
+                            .Some(mi) => {
+                                let sc = z.view().scores.values_view()[mi]
+                                redblood.resp.write_bulk(format_f64_bytes(sc), mut out)
+                            },
+                            .None => redblood.resp.write_null_bulk(mut out),
+                        },
+                        _ => write_wrong_type(mut out),
+                    }
+                },
+            }
+            return false
+        }
+    }
+
+    // General path for all remaining commands (re-uses execute_at without duplicating logic)
+    s.total_commands = s.total_commands - 1u64
+    let argv = Vec.with_capacity<Vec<u8>>(argc)
+    for sp in spans {
+        argv.push(buf[sp.start..sp.end].to_vec())
+    }
+    let res = s.execute_at(argv, now)
+    redblood.resp.encode(res.reply, mut out)
+    res.mutated
+}
+
+// ============================================================================
+// FULL COMMAND DISPATCH (`execute` & `execute_at`, jump-table dispatched)
+// ============================================================================
+
+/// Execute a single Redis command with an already-sampled timestamp `now`.
+pub fn Store.execute_at(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult needs { std.sys.Clock } {
+    if args.len() == 0u64 {
+        return err_res("ERR empty command")
+    }
+    s.total_commands = s.total_commands + 1u64
+    let cmd = args[0].view_of()
+    let lead = redblood.resp.first_upper_byte(cmd)
+
+    match lead {
+        65u8 => {
+            // A
+            if redblood.resp.ascii_upper_eq(cmd, "APPEND") {
+                return s.cmd_append(args, now)
+            }
+        },
+        67u8 => {
+            // C
+            if redblood.resp.ascii_upper_eq(cmd, "COMMAND") {
+                return ok_res(redblood.resp.Value.Array(Vec.new<redblood.resp.Value>()), false)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "CONFIG") {
+                return s.cmd_config(args)
+            }
+        },
+        68u8 => {
+            // D
+            if redblood.resp.ascii_upper_eq(cmd, "DEL") {
+                return s.cmd_del(args, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "DECR") {
+                if args.len() != 2u64 { return wrong_arity("decr") }
+                return s.cmd_incrby(args[1], -1i64, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "DECRBY") {
+                if args.len() != 3u64 { return wrong_arity("decrby") }
+                let .Some(delta) = parse_i64_arg(args[2]) else {
+                    return err_res("ERR value is not an integer or out of range")
+                }
+                if delta == (-9223372036854775807i64 - 1i64) {
+                    return err_res("ERR increment or decrement would overflow")
+                }
+                return s.cmd_incrby(args[1], -delta, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "DBSIZE") {
+                let _ = s.active_expire_cycle_at(now)
+                return ok_res(redblood.resp.Value.Integer(s.key_count().to_i64()), false)
+            }
+        },
+        69u8 => {
+            // E
+            if redblood.resp.ascii_upper_eq(cmd, "EXISTS") {
+                if args.len() < 2u64 { return wrong_arity("exists") }
+                let count: i64 = 0i64
+                for i in 1..args.len() {
+                    if s.is_live_any(args[i], now) {
+                        count = count + 1i64
+                    }
+                }
+                return ok_res(redblood.resp.Value.Integer(count), false)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "EXPIRE") {
+                return s.cmd_expire(args, 1000u64, false, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "EXPIREAT") {
+                return s.cmd_expire(args, 1000u64, true, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "ECHO") {
+                if args.len() != 2u64 { return wrong_arity("echo") }
+                return ok_res(redblood.resp.Value.Bulk(args[1].clone()), false)
+            }
+        },
+        70u8 => {
+            // F
+            if redblood.resp.ascii_upper_eq(cmd, "FLUSHDB") || redblood.resp.ascii_upper_eq(cmd, "FLUSHALL") {
+                s.kv.clear()
+                s.entries.clear()
+                s.expiries.clear()
+                s.used_memory = 0u64
+                return ok_res(redblood.resp.ok(), true)
+            }
+        },
+        71u8 => {
+            // G
+            if redblood.resp.ascii_upper_eq(cmd, "GET") {
+                if args.len() != 2u64 { return wrong_arity("get") }
+                let kh = s.hash_key(args[1])
+                match s.lookup_live_kv_idx(args[1], kh, now) {
+                    .Some(idx) => {
+                        s.keyspace_hits = s.keyspace_hits + 1u64
+                        if s.max_memory > 0u64 {
+                            s.kv.slot_touch_lru(idx, now / 1000u64)
+                        }
+                        return ok_res(redblood.resp.Value.Bulk(s.kv.slot_val_to_vec(idx)), false)
+                    },
+                    .None => {
+                        if !s.entries.is_empty() && s.lookup_live_idx(args[1], now).is_some() {
+                            return wrong_type()
+                        }
+                        s.keyspace_misses = s.keyspace_misses + 1u64
+                        return ok_res(redblood.resp.Value.NullBulk, false)
+                    },
+                }
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "GETRANGE") {
+                return s.cmd_getrange(args, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "GETSET") {
+                return s.cmd_getset(args, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "GETDEL") {
+                return s.cmd_getdel(args, now)
+            }
+        },
+        72u8 => {
+            // H
+            if args.len() >= 2u64 && s.lookup_live_kv_idx(args[1], s.hash_key(args[1]), now).is_some() {
+                return wrong_type()
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "HGET") { return s.cmd_hget(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HSET") { return s.cmd_hset(args, false, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HMSET") { return s.cmd_hset(args, true, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HSETNX") { return s.cmd_hsetnx(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HMGET") { return s.cmd_hmget(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HDEL") { return s.cmd_hdel(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HEXISTS") { return s.cmd_hexists(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HLEN") { return s.cmd_hlen(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HGETALL") { return s.cmd_hgetall(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HKEYS") { return s.cmd_hkeys_or_vals(args, true, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HVALS") { return s.cmd_hkeys_or_vals(args, false, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "HINCRBY") { return s.cmd_hincrby(args, now) }
+        },
+        73u8 => {
+            // I
+            if redblood.resp.ascii_upper_eq(cmd, "INCR") {
+                if args.len() != 2u64 { return wrong_arity("incr") }
+                return s.cmd_incrby(args[1], 1i64, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "INCRBY") {
+                if args.len() != 3u64 { return wrong_arity("incrby") }
+                let .Some(delta) = parse_i64_arg(args[2]) else {
+                    return err_res("ERR value is not an integer or out of range")
+                }
+                return s.cmd_incrby(args[1], delta, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "INCRBYFLOAT") {
+                if args.len() != 3u64 { return wrong_arity("incrbyfloat") }
+                let .Some(delta) = parse_f64_arg(args[2]) else {
+                    return err_res("ERR value is not a valid float")
+                }
+                return s.cmd_incrbyfloat(args[1], delta, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "INFO") {
+                return s.cmd_info(now)
+            }
+        },
+        75u8 => {
+            // K
+            if redblood.resp.ascii_upper_eq(cmd, "KEYS") {
+                if args.len() != 2u64 { return wrong_arity("keys") }
+                let _ = s.active_expire_cycle_at(now)
+                let pat = args[1].view_of()
+                let out = Vec.new<redblood.resp.Value>()
+                let handles = Vec.with_capacity<u64>(s.kv.len)
+                s.kv.push_all_handles(mut handles)
+                for idx in handles {
+                    let kv = s.kv.slot_key_to_vec(idx)
+                    if redblood.glob.matches(pat, kv) {
+                        out.push(redblood.resp.Value.Bulk(move kv))
+                    }
+                }
+                for k in s.entries.keys_view() {
+                    let kv = k.to_vec()
+                    if redblood.glob.matches(pat, kv) {
+                        out.push(redblood.resp.Value.Bulk(move kv))
+                    }
+                }
+                return ok_res(redblood.resp.Value.Array(move out), false)
+            }
+        },
+        76u8 => {
+            // L
+            if args.len() >= 2u64 && s.lookup_live_kv_idx(args[1], s.hash_key(args[1]), now).is_some() {
+                return wrong_type()
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "LPUSH") { return s.cmd_push(args, true, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "LPOP") { return s.cmd_pop(args, true, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "LLEN") { return s.cmd_llen(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "LRANGE") { return s.cmd_lrange(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "LINDEX") { return s.cmd_lindex(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "LSET") { return s.cmd_lset(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "LTRIM") { return s.cmd_ltrim(args, now) }
+        },
+        77u8 => {
+            // M
+            if redblood.resp.ascii_upper_eq(cmd, "MEMORY") {
+                return s.cmd_memory(args, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "MGET") {
+                if args.len() < 2u64 { return wrong_arity("mget") }
+                let out = Vec.with_capacity<redblood.resp.Value>(args.len() - 1u64)
+                for i in 1..args.len() {
+                    let kh = s.hash_key(args[i])
+                    match s.lookup_live_kv_idx(args[i], kh, now) {
+                        .Some(idx) => out.push(redblood.resp.Value.Bulk(s.kv.slot_val_to_vec(idx))),
+                        .None => out.push(redblood.resp.Value.NullBulk),
+                    }
+                }
+                return ok_res(redblood.resp.Value.Array(move out), false)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "MSET") {
+                if args.len() < 3u64 || (args.len() - 1u64) % 2u64 != 0u64 {
+                    return wrong_arity("mset")
+                }
+                let i: u64 = 1u64
+                while i < args.len() {
+                    s.put_entry_exp(
+                        redblood.compact.CompactKey.from_slice(args[i]),
+                        make_str_value(args[i + 1u64]),
+                        Option.None,
+                        now,
+                    )
+                    i = i + 2u64
+                }
+                return ok_res(redblood.resp.ok(), true)
+            }
+        },
+        80u8 => {
+            // P
+            if redblood.resp.ascii_upper_eq(cmd, "PING") {
+                if args.len() == 1u64 { return ok_res(redblood.resp.pong(), false) }
+                if args.len() == 2u64 { return ok_res(redblood.resp.Value.Bulk(args[1].clone()), false) }
+                return wrong_arity("ping")
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "PEXPIRE") { return s.cmd_expire(args, 1u64, false, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "PEXPIREAT") { return s.cmd_expire(args, 1u64, true, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "PTTL") { return s.cmd_ttl(args, true, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "PERSIST") { return s.cmd_persist(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "PSETEX") { return s.cmd_setex(args, 1u64, now) }
+        },
+        82u8 => {
+            // R
+            if redblood.resp.ascii_upper_eq(cmd, "RPUSH") {
+                if args.len() >= 3u64 && s.lookup_live_kv_idx(args[1], s.hash_key(args[1]), now).is_some() { return wrong_type() }
+                return s.cmd_push(args, false, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "RPOP") {
+                if args.len() >= 2u64 && s.lookup_live_kv_idx(args[1], s.hash_key(args[1]), now).is_some() { return wrong_type() }
+                return s.cmd_pop(args, false, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "RENAME") { return s.cmd_rename(args, false, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "RENAMENX") { return s.cmd_rename(args, true, now) }
+        },
+        83u8 => {
+            // S
+            if redblood.resp.ascii_upper_eq(cmd, "SET") { return s.cmd_set(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "SETNX") { return s.cmd_setnx(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "SETEX") { return s.cmd_setex(args, 1000u64, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "STRLEN") { return s.cmd_strlen(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "SCAN") { return s.cmd_scan(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "SADD") {
+                if args.len() >= 3u64 && s.lookup_live_kv_idx(args[1], s.hash_key(args[1]), now).is_some() { return wrong_type() }
+                return s.cmd_sadd(args, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "SREM") {
+                if args.len() >= 3u64 && s.lookup_live_kv_idx(args[1], s.hash_key(args[1]), now).is_some() { return wrong_type() }
+                return s.cmd_srem(args, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "SISMEMBER") {
+                if args.len() == 3u64 && s.lookup_live_kv_idx(args[1], s.hash_key(args[1]), now).is_some() { return wrong_type() }
+                return s.cmd_sismember(args, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "SMEMBERS") {
+                if args.len() == 2u64 && s.lookup_live_kv_idx(args[1], s.hash_key(args[1]), now).is_some() { return wrong_type() }
+                return s.cmd_smembers(args, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "SCARD") {
+                if args.len() == 2u64 && s.lookup_live_kv_idx(args[1], s.hash_key(args[1]), now).is_some() { return wrong_type() }
+                return s.cmd_scard(args, now)
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "SUNION") { return s.cmd_set_algebra(args, 0u8, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "SINTER") { return s.cmd_set_algebra(args, 1u8, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "SDIFF") { return s.cmd_set_algebra(args, 2u8, now) }
+        },
+        84u8 => {
+            // T
+            if redblood.resp.ascii_upper_eq(cmd, "TTL") { return s.cmd_ttl(args, false, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "TYPE") { return s.cmd_type(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "TIME") {
+                let wall_ns = std.time.wall_ns()
+                let secs = wall_ns / 1000000000i64
+                let usecs = (wall_ns % 1000000000i64) / 1000i64
+                let out = Vec.new<redblood.resp.Value>()
+                out.push(redblood.resp.Value.Bulk(format_i64_bytes(secs)))
+                out.push(redblood.resp.Value.Bulk(format_i64_bytes(usecs)))
+                return ok_res(redblood.resp.Value.Array(move out), false)
+            }
+        },
+        85u8 => {
+            // U
+            if redblood.resp.ascii_upper_eq(cmd, "UNLINK") { return s.cmd_del(args, now) }
+        },
+        90u8 => {
+            // Z
+            if args.len() >= 2u64 && s.lookup_live_kv_idx(args[1], s.hash_key(args[1]), now).is_some() {
+                return wrong_type()
+            }
+            if redblood.resp.ascii_upper_eq(cmd, "ZADD") { return s.cmd_zadd(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "ZREM") { return s.cmd_zrem(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "ZSCORE") { return s.cmd_zscore(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "ZCARD") { return s.cmd_zcard(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "ZCOUNT") { return s.cmd_zcount(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "ZRANK") { return s.cmd_zrank(args, false, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "ZREVRANK") { return s.cmd_zrank(args, true, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "ZRANGE") { return s.cmd_zrange(args, false, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "ZREVRANGE") { return s.cmd_zrange(args, true, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "ZRANGEBYSCORE") { return s.cmd_zrangebyscore(args, now) }
+            if redblood.resp.ascii_upper_eq(cmd, "ZINCRBY") { return s.cmd_zincrby(args, now) }
+        },
+        _ => (),
+    }
+
+    let cname = std.text.from_utf8_lossy(cmd)
+    let msg = "ERR unknown command '"
+    msg.push(cname)
+    msg.push("'")
+    ExecResult { reply: redblood.resp.Value.Error(move msg), mutated: false }
+}
+
+// ==================== STRING & KEY COMMANDS ====================
+
+fn Store.cmd_config(s: Store, args: [Vec<u8>]) -> ExecResult {
+    if args.len() < 2u64 { return wrong_arity("config") }
+    if redblood.resp.ascii_upper_eq(args[1], "GET") {
+        if args.len() < 3u64 { return wrong_arity("config") }
+        let pat = args[2].view_of()
+        let out = Vec.new<redblood.resp.Value>()
+        if redblood.glob.matches(pat, std.bytes.of_str("maxmemory")) {
+            out.push(redblood.resp.bulk_str("maxmemory"))
+            let m = ""
+            std.text.push_u64(mut m, s.max_memory)
+            out.push(redblood.resp.bulk_str(m))
+        }
+        if redblood.glob.matches(pat, std.bytes.of_str("maxmemory-policy")) {
+            out.push(redblood.resp.bulk_str("maxmemory-policy"))
+            out.push(redblood.resp.bulk_str(s.eviction_policy.name()))
+        }
+        if redblood.glob.matches(pat, std.bytes.of_str("databases")) {
+            out.push(redblood.resp.bulk_str("databases"))
+            out.push(redblood.resp.bulk_str("1"))
+        }
+        if redblood.glob.matches(pat, std.bytes.of_str("save")) {
+            out.push(redblood.resp.bulk_str("save"))
+            out.push(redblood.resp.bulk_str(""))
+        }
+        return ok_res(redblood.resp.Value.Array(move out), false)
+    }
+    ok_res(redblood.resp.ok(), false)
+}
+
+fn Store.cmd_memory(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 2u64 { return wrong_arity("memory") }
+    if redblood.resp.ascii_upper_eq(args[1], "USAGE") {
+        if args.len() < 3u64 { return wrong_arity("memory") }
+        let kh = s.hash_key(args[2])
+        if s.lookup_live_kv_idx(args[2], kh, now) is .Some(idx) {
+            return ok_res(redblood.resp.Value.Integer(s.kv.slot_approx_bytes(idx).to_i64()), false)
+        }
+        match s.lookup_live_idx(args[2], now) {
+            .None => return ok_res(redblood.resp.Value.NullBulk, false),
+            .Some(idx) => {
+                let b = redblood.compact.meta_approx_bytes(s.entries.values_view()[idx].meta)
+                return ok_res(redblood.resp.Value.Integer(b.to_i64()), false)
+            },
+        }
+    }
+    err_res("ERR unknown MEMORY subcommand")
+}
+
+fn Store.cmd_info(mut s: Store, now: u64) -> ExecResult {
+    let _ = s.active_expire_cycle_at(now)
+    let keys_n = s.key_count()
+    let exp_live = s.expiries.len()
+    let cmds_n = s.total_commands
+    let exp_n = s.expired_keys
+    let info = "# Server\r\nredis_version:7.2.0-redblood\r\nredblood_version:0.1.0\r\n\r\n# Memory\r\nused_memory:"
+    std.text.push_u64(mut info, s.used_memory)
+    info.push("\r\nmaxmemory:")
+    std.text.push_u64(mut info, s.max_memory)
+    info.push("\r\nmaxmemory_policy:")
+    info.push(s.eviction_policy.name())
+    info.push("\r\n\r\n# Stats\r\ntotal_commands_processed:")
+    std.text.push_u64(mut info, cmds_n)
+    info.push("\r\nexpired_keys:")
+    std.text.push_u64(mut info, exp_n)
+    info.push("\r\nevicted_keys:")
+    std.text.push_u64(mut info, s.evicted_keys)
+    info.push("\r\nkeyspace_hits:")
+    std.text.push_u64(mut info, s.keyspace_hits)
+    info.push("\r\nkeyspace_misses:")
+    std.text.push_u64(mut info, s.keyspace_misses)
+    info.push("\r\n\r\n# Keyspace\r\ndb0:keys=")
+    std.text.push_u64(mut info, keys_n)
+    info.push(",expires=")
+    std.text.push_u64(mut info, exp_live)
+    info.push("\r\n")
+    ok_res(redblood.resp.bulk_str(info), false)
+}
+
+fn Store.cmd_set(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 3u64 {
+        return wrong_arity("set")
+    }
+    // Fast path for plain `SET key val` (in-place overwrite + maxmemory enforcement!)
+    if args.len() == 3u64 {
+        let kh = s.hash_key(args[1])
+        let has_exp = !s.expiries.is_empty()
+        if s.exec_fast_set_quiet(args[1], kh, args[2], now, has_exp) {
+            return ok_res(redblood.resp.ok(), true)
+        } else {
+            return oom_res()
+        }
+    }
+
+    let nx = false
+    let xx = false
+    let get_old = false
+    let keep_ttl = false
+    let new_exp: Option<u64> = Option.None
+
+    let i: u64 = 3u64
+    while i < args.len() {
+        let opt = args[i].view_of()
+        if redblood.resp.ascii_upper_eq(opt, "NX") {
+            nx = true
+            i = i + 1u64
+        } else if redblood.resp.ascii_upper_eq(opt, "XX") {
+            xx = true
+            i = i + 1u64
+        } else if redblood.resp.ascii_upper_eq(opt, "GET") {
+            get_old = true
+            i = i + 1u64
+        } else if redblood.resp.ascii_upper_eq(opt, "KEEPTTL") {
+            keep_ttl = true
+            i = i + 1u64
+        } else if redblood.resp.ascii_upper_eq(opt, "EX") || redblood.resp.ascii_upper_eq(opt, "PX") {
+            if i + 1u64 >= args.len() {
+                return err_res("ERR syntax error")
+            }
+            let .Some(ttl) = parse_i64_arg(args[i + 1u64]) else {
+                return err_res("ERR value is not an integer or out of range")
+            }
+            let mult = if redblood.resp.ascii_upper_eq(opt, "EX") { 1000u64 } else { 1u64 }
+            let .Some(deadline) = compute_expiry_ms(now, ttl, mult) else {
+                return err_res("ERR invalid expire time in 'set' command")
+            }
+            new_exp = Option.Some(deadline)
+            i = i + 2u64
+        } else {
+            return err_res("ERR syntax error")
+        }
+    }
+
+    if nx && xx {
+        return err_res("ERR XX and NX options at the same time are not compatible")
+    }
+
+    let existing = s.take_live_with_exp(args[1], now)
+    let old_reply = redblood.resp.Value.NullBulk
+    let old_exp: Option<u64> = Option.None
+
+    match move existing {
+        .Some((val, exp)) => {
+            old_exp = exp
+            if get_old {
+                match entry_str_to_vec(val) {
+                    .Some(bs) => {
+                        old_reply = redblood.resp.Value.Bulk(move bs)
+                        if nx {
+                            s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), move val, old_exp, now)
+                            return ok_res(move old_reply, false)
+                        }
+                    },
+                    .None => {
+                        s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), move val, old_exp, now)
+                        return wrong_type()
+                    },
+                }
+            } else if nx {
+                s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), move val, old_exp, now)
+                return ok_res(redblood.resp.Value.NullBulk, false)
+            }
+        },
+        .None => {
+            if xx {
+                return ok_res(redblood.resp.Value.NullBulk, false)
+            }
+        },
+    }
+
+    let final_exp = if keep_ttl { old_exp } else { new_exp }
+    let hdr_b = if args[1].len() < 128u64 && args[2].len() < 128u64 { 2u64 } else { 9u64 }
+    let need = hdr_b + args[1].len() + args[2].len() + 16u64
+    if s.max_memory > 0u64 && !s.ensure_memory(need, now) {
+        return oom_res()
+    }
+    s.put_str_kv(args[1], args[2], final_exp, now)
+
+    if get_old {
+        ok_res(move old_reply, true)
+    } else {
+        ok_res(redblood.resp.ok(), true)
+    }
+}
+
+fn Store.cmd_setnx(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 3u64 { return wrong_arity("setnx") }
+    if s.is_live_any(args[1], now) {
+        return ok_res(redblood.resp.Value.Integer(0i64), false)
+    }
+    s.put_str_kv(args[1], args[2], Option.None, now)
+    ok_res(redblood.resp.Value.Integer(1i64), true)
+}
+
+fn Store.cmd_setex(mut s: Store, args: [Vec<u8>], mult: u64, now: u64) -> ExecResult {
+    if args.len() != 4u64 { return wrong_arity("setex") }
+    let .Some(ttl) = parse_i64_arg(args[2]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    let .Some(exp) = compute_expiry_ms(now, ttl, mult) else {
+        return err_res("ERR invalid expire time in 'setex' command")
+    }
+    s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), make_str_value(args[3]), Option.Some(exp), now)
+    ok_res(redblood.resp.ok(), true)
+}
+
+fn Store.cmd_getset(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 3u64 { return wrong_arity("getset") }
+    let prev = match s.take_live_with_exp(args[1], now) {
+        .None => redblood.resp.Value.NullBulk,
+        .Some((val, exp)) => {
+            match entry_str_to_vec(val) {
+                .Some(bs) => redblood.resp.Value.Bulk(move bs),
+                .None => {
+                    s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), move val, exp, now)
+                    return wrong_type()
+                },
+            }
+        },
+    }
+    s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), make_str_value(args[2]), Option.None, now)
+    ok_res(move prev, true)
+}
+
+fn Store.cmd_getdel(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("getdel") }
+    match s.take_live_with_exp(args[1], now) {
+        .None => ok_res(redblood.resp.Value.NullBulk, false),
+        .Some((val, exp)) => {
+            match entry_str_to_vec(val) {
+                .Some(bs) => ok_res(redblood.resp.Value.Bulk(move bs), true),
+                .None => {
+                    s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), move val, exp, now)
+                    wrong_type()
+                },
+            }
+        },
+    }
+}
+
+fn Store.cmd_append(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 3u64 { return wrong_arity("append") }
+    let kh = s.hash_key(args[1])
+    match s.lookup_live_kv_idx(args[1], kh, now) {
+        .Some(idx) => {
+            let exp = if s.kv.slot_has_expiry(idx) {
+                s.find_expiry_ms(args[1])
+            } else {
+                Option.None<u64>
+            }
+            let buf_v = s.kv.slot_val_to_vec(idx)
+            buf_v.push_bytes(args[2])
+            let n = buf_v.len().to_i64()
+            s.put_str_kv(args[1], buf_v, exp, now)
+            ok_res(redblood.resp.Value.Integer(n), true)
+        },
+        .None => {
+            if !s.entries.is_empty() && s.lookup_live_idx(args[1], now).is_some() {
+                return wrong_type()
+            }
+            let n = args[2].len().to_i64()
+            s.put_str_kv(args[1], args[2], Option.None, now)
+            ok_res(redblood.resp.Value.Integer(n), true)
+        },
+    }
+}
+
+fn Store.cmd_strlen(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("strlen") }
+    let kh = s.hash_key(args[1])
+    match s.lookup_live_kv_idx(args[1], kh, now) {
+        .Some(idx) => ok_res(redblood.resp.Value.Integer(s.kv.slot_val_len(idx).to_i64()), false),
+        .None => {
+            if !s.entries.is_empty() && s.lookup_live_idx(args[1], now).is_some() {
+                wrong_type()
+            } else {
+                ok_res(redblood.resp.Value.Integer(0i64), false)
+            }
+        },
+    }
+}
+
+fn Store.cmd_getrange(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 4u64 { return wrong_arity("getrange") }
+    let .Some(start_raw) = parse_i64_arg(args[2]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    let .Some(end_raw) = parse_i64_arg(args[3]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    let kh = s.hash_key(args[1])
+    match s.lookup_live_kv_idx(args[1], kh, now) {
+        .None => {
+            if !s.entries.is_empty() && s.lookup_live_idx(args[1], now).is_some() {
+                wrong_type()
+            } else {
+                ok_res(redblood.resp.Value.Bulk(Vec.new<u8>()), false)
+            }
+        },
+        .Some(idx) => {
+            let bs = s.kv.slot_val_to_vec(idx)
+            let len = bs.len()
+            if len == 0u64 || (start_raw < 0i64 && end_raw < 0i64 && start_raw > end_raw) {
+                return ok_res(redblood.resp.Value.Bulk(Vec.new<u8>()), false)
+            }
+            let st = normalize_index(start_raw, len)
+            let en = normalize_index(end_raw, len)
+            let st_clamped = if st < 0i64 { 0i64 } else { st }
+            let en_clamped = if en < 0i64 {
+                0i64
+            } else if en >= len.to_i64() {
+                len.to_i64() - 1i64
+            } else {
+                en
+            }
+            if st_clamped > en_clamped || st_clamped >= len.to_i64() {
+                return ok_res(redblood.resp.Value.Bulk(Vec.new<u8>()), false)
+            }
+            let slice = bs.view_of()[st_clamped.to_u64()..en_clamped.to_u64() + 1u64].to_vec()
+            ok_res(redblood.resp.Value.Bulk(move slice), false)
+        },
+    }
+}
+
+fn Store.cmd_incrby(mut s: Store, key: [u8], delta: i64, now: u64) -> ExecResult {
+    let kh = s.hash_key(key)
+    match s.lookup_live_kv_idx(key, kh, now) {
+        .None => {
+            if !s.entries.is_empty() && s.lookup_live_idx(key, now).is_some() {
+                return wrong_type()
+            }
+            s.put_int_kv(key, delta, Option.None, now)
+            ok_res(redblood.resp.Value.Integer(delta), true)
+        },
+        .Some(idx) => {
+            match s.kv.slot_as_int(idx) {
+                .Some(cur) => match checked_add_i64(cur, delta) {
+                    .None => err_res("ERR increment or decrement would overflow"),
+                    .Some(next) => {
+                        s.kv.update_int_slot(idx, next, now / 1000u64)
+                        ok_res(redblood.resp.Value.Integer(next), true)
+                    },
+                },
+                .None => {
+                    let bs = s.kv.slot_val_to_vec(idx)
+                    match parse_i64_arg(bs) {
+                        .None => err_res("ERR value is not an integer or out of range"),
+                        .Some(cur) => match checked_add_i64(cur, delta) {
+                            .None => err_res("ERR increment or decrement would overflow"),
+                            .Some(next) => {
+                                let exp = if s.kv.slot_has_expiry(idx) {
+                                    s.find_expiry_ms(key)
+                                } else {
+                                    Option.None<u64>
+                                }
+                                s.put_int_kv(key, next, exp, now)
+                                ok_res(redblood.resp.Value.Integer(next), true)
+                            },
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn is_finite(x: f64) -> bool {
+    x - x == 0.0f64
+}
+
+fn Store.cmd_incrbyfloat(mut s: Store, key: [u8], delta: f64, now: u64) -> ExecResult {
+    let kh = s.hash_key(key)
+    match s.lookup_live_kv_idx(key, kh, now) {
+        .None => {
+            if !s.entries.is_empty() && s.lookup_live_idx(key, now).is_some() {
+                return wrong_type()
+            }
+            if !is_finite(delta) { return err_res("ERR increment would produce NaN or Infinity") }
+            let formatted = format_f64_plain(delta)
+            let reply = formatted.clone()
+            s.put_str_kv(key, formatted, Option.None, now)
+            ok_res(redblood.resp.Value.Bulk(move reply), true)
+        },
+        .Some(idx) => {
+            let bs = s.kv.slot_val_to_vec(idx)
+            match parse_f64_arg(bs) {
+                .None => err_res("ERR value is not a valid float"),
+                .Some(cur) => {
+                    let next = cur + delta
+                    if !is_finite(cur) {
+                        err_res("ERR value is not a valid float")
+                    } else if !is_finite(next) {
+                        err_res("ERR increment would produce NaN or Infinity")
+                    } else {
+                        let exp = if s.kv.slot_has_expiry(idx) {
+                            s.find_expiry_ms(key)
+                        } else {
+                            Option.None<u64>
+                        }
+                        let fmt = format_f64_plain(next)
+                        let reply = fmt.clone()
+                        s.put_str_kv(key, fmt, exp, now)
+                        ok_res(redblood.resp.Value.Bulk(move reply), true)
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn Store.cmd_del(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 2u64 { return wrong_arity("del") }
+    let removed: i64 = 0i64
+    for i in 1..args.len() {
+        if s.is_live_any(args[i], now) {
+            if s.delete_any_accounting(args[i]) {
+                removed = removed + 1i64
+            }
+        }
+    }
+    ok_res(redblood.resp.Value.Integer(removed), removed > 0i64)
+}
+
+fn Store.cmd_type(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("type") }
+    let kh = s.hash_key(args[1])
+    if s.lookup_live_kv_idx(args[1], kh, now).is_some() {
+        return ok_res(redblood.resp.Value.Simple("string"), false)
+    }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Simple("none"), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            let tname = match vals[idx].value {
+                .InlineStr { .. } | .Int(_) | .Str(_) => "string",
+                .List(_) => "list",
+                .Hash(_) => "hash",
+                .Set(_) => "set",
+                .ZSet(_) => "zset",
+            }
+            ok_res(redblood.resp.Value.Simple(tname), false)
+        },
+    }
+}
+
+fn Store.cmd_rename(mut s: Store, args: [Vec<u8>], is_nx: bool, now: u64) -> ExecResult {
+    if args.len() != 3u64 { return wrong_arity("rename") }
+    let .Some((val, exp)) = s.take_live_with_exp(args[1], now) else {
+        return err_res("ERR no such key")
+    }
+    if is_nx {
+        if args[1].view_of().eq(args[2]) || s.is_live_any(args[2], now) {
+            s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), move val, exp, now)
+            return ok_res(redblood.resp.Value.Integer(0i64), false)
+        }
+        s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[2]), move val, exp, now)
+        return ok_res(redblood.resp.Value.Integer(1i64), true)
+    }
+    s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[2]), move val, exp, now)
+    ok_res(redblood.resp.ok(), true)
+}
+
+fn Store.cmd_expire(mut s: Store, args: [Vec<u8>], mult: u64, is_abs: bool, now: u64) -> ExecResult {
+    if args.len() < 3u64 { return wrong_arity("expire") }
+    let .Some(ttl) = parse_i64_arg(args[2]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    let nx = false
+    let xx = false
+    let gt = false
+    let lt = false
+    for i in 3u64..args.len() {
+        let opt = args[i].view_of()
+        if redblood.resp.ascii_upper_eq(opt, "NX") { nx = true }
+        else if redblood.resp.ascii_upper_eq(opt, "XX") { xx = true }
+        else if redblood.resp.ascii_upper_eq(opt, "GT") { gt = true }
+        else if redblood.resp.ascii_upper_eq(opt, "LT") { lt = true }
+        else { return err_res("ERR Unsupported option ${std.text.from_utf8_lossy(opt)}") }
+    }
+    if nx && (xx || gt || lt) { return err_res("ERR NX and XX, GT or LT options at the same time are not compatible") }
+    if gt && lt { return err_res("ERR GT and LT options at the same time are not compatible") }
+
+    if mult > 1u64 && ttl < 0i64 - (MAX_EXPIRY_MS / mult).to_i64() { return err_res("ERR invalid expire time") }
+    // `.None` means the deadline has passed.
+    let deadline: Option<u64> = Option.None
+    if ttl > 0i64 {
+        let .Some(ts) = compute_expiry_ms(if is_abs { 0u64 } else { now }, ttl, mult) else {
+            return err_res("ERR invalid expire time")
+        }
+        if ts > now { deadline = Option.Some(ts) }
+    }
+
+    let kh = s.hash_key(args[1])
+    let kv_idx = s.lookup_live_kv_idx(args[1], kh, now)
+    let cmp_idx = if kv_idx.is_some() { Option.None<u64> } else { s.lookup_live_idx(args[1], now) }
+    if kv_idx.is_none() && cmp_idx.is_none() {
+        return ok_res(redblood.resp.Value.Integer(0i64), false)
+    }
+    if nx || xx || gt || lt {
+        // A key without a TTL lives forever, so it counts as later than any deadline.
+        let next = deadline ?? 0u64
+        let allowed = match s.find_expiry_ms(args[1]) {
+            .Some(cur) => !nx && (!gt || next > cur) && (!lt || next < cur),
+            .None => !xx && !gt,
+        }
+        if !allowed { return ok_res(redblood.resp.Value.Integer(0i64), false) }
+    }
+
+    match deadline {
+        .None => {
+            let _ = s.delete_any_accounting(args[1])
+            ok_res(redblood.resp.Value.Integer(1i64), true)
+        },
+        .Some(ts) => {
+            if kv_idx is .Some(ki) {
+                s.kv.slot_set_expiry(ki, true, now / 1000u64)
+            } else if cmp_idx is .Some(ci) {
+                s.entries.with_value_mut(ci) { mut entry =>
+                    entry.meta = redblood.compact.meta_set_expiry(entry.meta, true)
+                }
+            }
+            s.expiries.insert(redblood.compact.CompactKey.from_slice(args[1]), ts)
+            ok_res(redblood.resp.Value.Integer(1i64), true)
+        },
+    }
+}
+
+fn Store.cmd_ttl(mut s: Store, args: [Vec<u8>], millis: bool, now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("ttl") }
+    let kh = s.hash_key(args[1])
+    let has_exp = false
+    if s.lookup_live_kv_idx(args[1], kh, now) is .Some(ki) {
+        has_exp = s.kv.slot_has_expiry(ki)
+    } else if s.lookup_live_idx(args[1], now) is .Some(ci) {
+        has_exp = redblood.compact.meta_has_expiry(s.entries.values_view()[ci].meta)
+    } else {
+        return ok_res(redblood.resp.Value.Integer(-2i64), false)
+    }
+    if !has_exp {
+        return ok_res(redblood.resp.Value.Integer(-1i64), false)
+    }
+    match s.find_expiry_ms(args[1]) {
+        .None => ok_res(redblood.resp.Value.Integer(-1i64), false),
+        .Some(ts) => {
+            let rem_ms = if ts > now { ts - now } else { 0u64 }
+            if millis {
+                ok_res(redblood.resp.Value.Integer(rem_ms.to_i64()), false)
+            } else {
+                let rem_s = (rem_ms + 500u64) / 1000u64
+                ok_res(redblood.resp.Value.Integer(rem_s.to_i64()), false)
+            }
+        },
+    }
+}
+
+fn Store.cmd_persist(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("persist") }
+    let kh = s.hash_key(args[1])
+    let had = false
+    if s.lookup_live_kv_idx(args[1], kh, now) is .Some(ki) {
+        if s.kv.slot_has_expiry(ki) {
+            had = true
+            s.kv.slot_set_expiry(ki, false, now / 1000u64)
+        }
+    } else if s.lookup_live_idx(args[1], now) is .Some(ci) {
+        s.entries.with_value_mut(ci) { mut entry =>
+            if redblood.compact.meta_has_expiry(entry.meta) {
+                had = true
+                entry.meta = redblood.compact.meta_set_expiry(entry.meta, false)
+            }
+        }
+    } else {
+        return ok_res(redblood.resp.Value.Integer(0i64), false)
+    }
+    if had {
+        s.clear_expiry_index(args[1])
+    }
+    ok_res(redblood.resp.Value.Integer(if had { 1i64 } else { 0i64 }), had)
+}
+
+fn Store.cmd_scan(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 2u64 { return wrong_arity("scan") }
+    let .Some(cursor_i) = parse_i64_arg(args[1]) else {
+        return err_res("ERR invalid cursor")
+    }
+    if cursor_i < 0i64 { return err_res("ERR invalid cursor") }
+    let cursor = cursor_i.to_u64()
+    let pat = std.bytes.of_str("*")
+    let count: u64 = 10u64
+
+    let i: u64 = 2u64
+    while i < args.len() {
+        if redblood.resp.ascii_upper_eq(args[i], "MATCH") && i + 1u64 < args.len() {
+            pat = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if redblood.resp.ascii_upper_eq(args[i], "COUNT") && i + 1u64 < args.len() {
+            let .Some(c) = parse_i64_arg(args[i + 1u64]) else {
+                return err_res("ERR value is not an integer or out of range")
+            }
+            if c <= 0i64 { return err_res("ERR syntax error") }
+            count = c.to_u64()
+            i = i + 2u64
+        } else {
+            return err_res("ERR syntax error")
+        }
+    }
+
+    let _ = s.active_expire_cycle_at(now)
+    let all_keys = Vec.with_capacity<Vec<u8>>(s.key_count())
+    let handles = Vec.with_capacity<u64>(s.kv.len)
+    s.kv.push_all_handles(mut handles)
+    for idx in handles {
+        all_keys.push(s.kv.slot_key_to_vec(idx))
+    }
+    for k in s.entries.keys_view() {
+        all_keys.push(k.to_vec())
+    }
+    let total = all_keys.len()
+    let matched = Vec.new<redblood.resp.Value>()
+    let idx = cursor
+    let scanned: u64 = 0u64
+    while idx < total && scanned < count {
+        if redblood.glob.matches(pat, all_keys[idx]) {
+            matched.push(redblood.resp.Value.Bulk(all_keys[idx].clone()))
+        }
+        idx = idx + 1u64
+        scanned = scanned + 1u64
+    }
+    let next_cursor: i64 = if idx >= total { 0i64 } else { idx.to_i64() }
+    let outer = Vec.new<redblood.resp.Value>()
+    outer.push(redblood.resp.Value.Bulk(format_i64_bytes(next_cursor)))
+    outer.push(redblood.resp.Value.Array(move matched))
+    ok_res(redblood.resp.Value.Array(move outer), false)
+}
+
+// ==================== LIST COMMANDS (IN-PLACE PUSH) ====================
+
+fn Store.cmd_push(mut s: Store, args: [Vec<u8>], left: bool, now: u64) -> ExecResult {
+    if args.len() < 3u64 {
+        return wrong_arity(if left { "lpush" } else { "rpush" })
+    }
+    match s.lookup_live_idx(args[1], now) {
+        .Some(idx) => {
+            let ok = true
+            let n: i64 = 0i64
+            s.entries.with_value_mut(idx) { mut entry =>
+                match swap_out_val(mut entry) {
+                    .List(bdq) => {
+                        let mb = move bdq
+                        let mdq = mb.take()
+                        for i in 2..args.len() {
+                            if left { mdq.push_front(args[i].clone()) } else { mdq.push_back(args[i].clone()) }
+                        }
+                        n = mdq.len().to_i64()
+                        mb.set(move mdq)
+                        entry.value = EntryValue.List(move mb)
+                    },
+                    other => {
+                        entry.value = move other
+                        ok = false
+                    },
+                }
+            }
+            if ok { ok_res(redblood.resp.Value.Integer(n), true) } else { wrong_type() }
+        },
+        .None => {
+            let dq = std.VecDeque.with_capacity<Vec<u8>>(args.len() - 2u64)
+            for i in 2..args.len() {
+                if left { dq.push_front(args[i].clone()) } else { dq.push_back(args[i].clone()) }
+            }
+            let n = dq.len().to_i64()
+            s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), EntryValue.List(Box.new(move dq)), Option.None, now)
+            ok_res(redblood.resp.Value.Integer(n), true)
+        },
+    }
+}
+
+fn Store.cmd_pop(mut s: Store, args: [Vec<u8>], left: bool, now: u64) -> ExecResult {
+    if args.len() != 2u64 && args.len() != 3u64 {
+        return wrong_arity(if left { "lpop" } else { "rpop" })
+    }
+    let multi = args.len() == 3u64
+    let count: u64 = 1u64
+    if multi {
+        let .Some(c) = parse_i64_arg(args[2]) else {
+            return err_res("ERR value is out of range, must be positive")
+        }
+        if c < 0i64 { return err_res("ERR value is out of range, must be positive") }
+        count = c.to_u64()
+    }
+    let .Some(idx) = s.lookup_live_idx(args[1], now) else {
+        return ok_res(if multi { redblood.resp.Value.NullArray } else { redblood.resp.Value.NullBulk }, false)
+    }
+
+    if !multi {
+        let ok = true
+        let became_empty = false
+        let popped: Option<Vec<u8>> = Option.None
+        s.entries.with_value_mut(idx) { mut entry =>
+            match swap_out_val(mut entry) {
+                .List(bdq) => {
+                    let mb = move bdq
+                    let mdq = mb.take()
+                    popped = if left { mdq.pop_front() } else { mdq.pop_back() }
+                    became_empty = mdq.is_empty()
+                    mb.set(move mdq)
+                    entry.value = EntryValue.List(move mb)
+                },
+                other => {
+                    entry.value = move other
+                    ok = false
+                },
+            }
+        }
+        if !ok { return wrong_type() }
+        if became_empty {
+            let _ = s.remove_key_accounting(args[1])
+        }
+        return match move popped {
+            .Some(v) => ok_res(redblood.resp.Value.Bulk(move v), true),
+            .None => ok_res(redblood.resp.Value.NullBulk, false),
+        }
+    }
+
+    let ok = true
+    let became_empty = false
+    let popped_any = false
+    let out = Vec.new<redblood.resp.Value>()
+    s.entries.with_value_mut(idx) { mut entry =>
+        match swap_out_val(mut entry) {
+            .List(bdq) => {
+                let mb = move bdq
+                let mdq = mb.take()
+                for _ in 0..count {
+                    let item = if left { mdq.pop_front() } else { mdq.pop_back() }
+                    match move item {
+                        .Some(v) => {
+                            popped_any = true
+                            out.push(redblood.resp.Value.Bulk(move v))
+                        },
+                        .None => break,
+                    }
+                }
+                became_empty = mdq.is_empty()
+                mb.set(move mdq)
+                entry.value = EntryValue.List(move mb)
+            },
+            other => {
+                entry.value = move other
+                ok = false
+            },
+        }
+    }
+    if !ok { return wrong_type() }
+    if became_empty {
+        let _ = s.remove_key_accounting(args[1])
+    }
+    ok_res(redblood.resp.Value.Array(move out), popped_any)
+}
+
+fn Store.cmd_llen(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("llen") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Integer(0i64), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .List(d) => ok_res(redblood.resp.Value.Integer(d.view().len().to_i64()), false),
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_lrange(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 4u64 { return wrong_arity("lrange") }
+    let .Some(start_raw) = parse_i64_arg(args[2]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    let .Some(stop_raw) = parse_i64_arg(args[3]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Array(Vec.new<redblood.resp.Value>()), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .List(bd) => {
+                    let d = bd.view()
+                    let len = d.len()
+                    if len == 0u64 {
+                        return ok_res(redblood.resp.Value.Array(Vec.new<redblood.resp.Value>()), false)
+                    }
+                    let st = normalize_index(start_raw, len)
+                    let en = normalize_index(stop_raw, len)
+                    let st_c = if st < 0i64 { 0i64 } else { st }
+                    let en_c = if en >= len.to_i64() { len.to_i64() - 1i64 } else { en }
+                    let out = Vec.new<redblood.resp.Value>()
+                    if st_c <= en_c && st_c < len.to_i64() {
+                        let i = st_c.to_u64()
+                        let end_u = en_c.to_u64()
+                        while i <= end_u {
+                            if d.get(i) is .Some(v) {
+                                out.push(redblood.resp.Value.Bulk(v.to_owned()))
+                            }
+                            i = i + 1u64
+                        }
+                    }
+                    ok_res(redblood.resp.Value.Array(move out), false)
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_lindex(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 3u64 { return wrong_arity("lindex") }
+    let .Some(idx_raw) = parse_i64_arg(args[2]) else {
+        if !s.is_live_any(args[1], now) { return ok_res(redblood.resp.Value.NullBulk, false) }
+        return err_res("ERR value is not an integer or out of range")
+    }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.NullBulk, false),
+        .Some(slot) => {
+            let vals = s.entries.values_view()
+            match vals[slot].value {
+                .List(bd) => {
+                    let d = bd.view()
+                    let pos = normalize_index(idx_raw, d.len())
+                    if pos < 0i64 || pos >= d.len().to_i64() {
+                        return ok_res(redblood.resp.Value.NullBulk, false)
+                    }
+                    match d.get(pos.to_u64()) {
+                        .Some(v) => ok_res(redblood.resp.Value.Bulk(v.to_owned()), false),
+                        .None => ok_res(redblood.resp.Value.NullBulk, false),
+                    }
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_lset(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 4u64 { return wrong_arity("lset") }
+    let .Some(idx_raw) = parse_i64_arg(args[2]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    let .Some((val, exp)) = s.take_live_with_exp(args[1], now) else {
+        return err_res("ERR no such key")
+    }
+    let bdq = match move val {
+        .List(d) => move d,
+        other => {
+            s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), move other, exp, now)
+            return wrong_type()
+        },
+    }
+    let dq = bdq.take()
+    let len = dq.len()
+    let pos = normalize_index(idx_raw, len)
+    if pos < 0i64 || pos >= len.to_i64() {
+        bdq.set(move dq)
+        s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), EntryValue.List(move bdq), exp, now)
+        return err_res("ERR index out of range")
+    }
+    let target = pos.to_u64()
+    let next_dq = std.VecDeque.with_capacity<Vec<u8>>(len)
+    let i: u64 = 0u64
+    while dq.pop_front() is .Some(item) {
+        if i == target {
+            next_dq.push_back(args[3].clone())
+        } else {
+            next_dq.push_back(move item)
+        }
+        i = i + 1u64
+    }
+    bdq.set(move next_dq)
+    s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), EntryValue.List(move bdq), exp, now)
+    ok_res(redblood.resp.ok(), true)
+}
+
+fn Store.cmd_ltrim(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 4u64 { return wrong_arity("ltrim") }
+    let .Some(start_raw) = parse_i64_arg(args[2]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    let .Some(stop_raw) = parse_i64_arg(args[3]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    let .Some((val, exp)) = s.take_live_with_exp(args[1], now) else {
+        return ok_res(redblood.resp.ok(), false)
+    }
+    let bdq = match move val {
+        .List(d) => move d,
+        other => {
+            s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), move other, exp, now)
+            return wrong_type()
+        },
+    }
+    let dq = bdq.take()
+    let len = dq.len()
+    let st = normalize_index(start_raw, len)
+    let en = normalize_index(stop_raw, len)
+    let st_c = if st < 0i64 { 0i64 } else { st }
+    let en_c = if en >= len.to_i64() { len.to_i64() - 1i64 } else { en }
+    let kept = std.VecDeque.new<Vec<u8>>()
+    if st_c <= en_c && st_c < len.to_i64() {
+        let i: u64 = 0u64
+        let lo = st_c.to_u64()
+        let hi = en_c.to_u64()
+        while dq.pop_front() is .Some(item) {
+            if i >= lo && i <= hi {
+                kept.push_back(move item)
+            }
+            i = i + 1u64
+        }
+    }
+    if !kept.is_empty() {
+        bdq.set(move kept)
+        s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), EntryValue.List(move bdq), exp, now)
+    }
+    ok_res(redblood.resp.ok(), true)
+}
+
+// ==================== HASH COMMANDS (IN-PLACE MUTATION) ====================
+
+fn Store.cmd_hset(mut s: Store, args: [Vec<u8>], is_hmset: bool, now: u64) -> ExecResult {
+    if args.len() < 4u64 || (args.len() - 2u64) % 2u64 != 0u64 {
+        return wrong_arity(if is_hmset { "hmset" } else { "hset" })
+    }
+    let added: i64 = 0i64
+    match s.lookup_live_idx(args[1], now) {
+        .Some(idx) => {
+            let ok = true
+            s.entries.with_value_mut(idx) { mut entry =>
+                match swap_out_val(mut entry) {
+                    .Hash(bhm) => {
+                        let mb = move bhm
+                        let mhm = mb.take()
+                        let i: u64 = 2u64
+                        while i < args.len() {
+                            let existed = mhm.index_of_slice_opt(args[i]).is_some()
+                            mhm.insert(args[i].clone(), args[i + 1u64].clone())
+                            if !existed { added = added + 1i64 }
+                            i = i + 2u64
+                        }
+                        mb.set(move mhm)
+                        entry.value = EntryValue.Hash(move mb)
+                    },
+                    other => {
+                        entry.value = move other
+                        ok = false
+                    },
+                }
+            }
+            if !ok { return wrong_type() }
+        },
+        .None => {
+            let hm = Map.new<Vec<u8>, Vec<u8>>()
+            let i: u64 = 2u64
+            while i < args.len() {
+                let existed = hm.index_of_slice_opt(args[i]).is_some()
+                hm.insert(args[i].clone(), args[i + 1u64].clone())
+                if !existed { added = added + 1i64 }
+                i = i + 2u64
+            }
+            s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), EntryValue.Hash(Box.new(move hm)), Option.None, now)
+        },
+    }
+    if is_hmset { ok_res(redblood.resp.ok(), true) } else { ok_res(redblood.resp.Value.Integer(added), true) }
+}
+
+fn Store.cmd_hsetnx(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 4u64 { return wrong_arity("hsetnx") }
+    match s.lookup_live_idx(args[1], now) {
+        .Some(idx) => {
+            let ok = true
+            let existed = false
+            s.entries.with_value_mut(idx) { mut entry =>
+                match swap_out_val(mut entry) {
+                    .Hash(bhm) => {
+                        let mb = move bhm
+                        let mhm = mb.take()
+                        existed = mhm.index_of_slice_opt(args[2]).is_some()
+                        if !existed { mhm.insert(args[2].clone(), args[3].clone()) }
+                        mb.set(move mhm)
+                        entry.value = EntryValue.Hash(move mb)
+                    },
+                    other => {
+                        entry.value = move other
+                        ok = false
+                    },
+                }
+            }
+            if !ok { return wrong_type() }
+            ok_res(redblood.resp.Value.Integer(if existed { 0i64 } else { 1i64 }), !existed)
+        },
+        .None => {
+            let hm = Map.new<Vec<u8>, Vec<u8>>()
+            hm.insert(args[2].clone(), args[3].clone())
+            s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), EntryValue.Hash(Box.new(move hm)), Option.None, now)
+            ok_res(redblood.resp.Value.Integer(1i64), true)
+        },
+    }
+}
+
+fn Store.cmd_hget(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 3u64 { return wrong_arity("hget") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.NullBulk, false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .Hash(bh) => {
+                    let h = bh.view()
+                    match h.index_of_slice_opt(args[2]) {
+                        .Some(fi) => ok_res(redblood.resp.Value.Bulk(h.values_view()[fi].clone()), false),
+                        .None => ok_res(redblood.resp.Value.NullBulk, false),
+                    }
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_hmget(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 3u64 { return wrong_arity("hmget") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => {
+            let out = Vec.with_capacity<redblood.resp.Value>(args.len() - 2u64)
+            for _ in 2..args.len() { out.push(redblood.resp.Value.NullBulk) }
+            ok_res(redblood.resp.Value.Array(move out), false)
+        },
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .Hash(bh) => {
+                    let h = bh.view()
+                    let out = Vec.with_capacity<redblood.resp.Value>(args.len() - 2u64)
+                    for i in 2..args.len() {
+                        match h.index_of_slice_opt(args[i]) {
+                            .Some(fi) => out.push(redblood.resp.Value.Bulk(h.values_view()[fi].clone())),
+                            .None => out.push(redblood.resp.Value.NullBulk),
+                        }
+                    }
+                    ok_res(redblood.resp.Value.Array(move out), false)
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_hdel(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 3u64 { return wrong_arity("hdel") }
+    let .Some(idx) = s.lookup_live_idx(args[1], now) else {
+        return ok_res(redblood.resp.Value.Integer(0i64), false)
+    }
+    let ok = true
+    let removed: i64 = 0i64
+    let became_empty = false
+    s.entries.with_value_mut(idx) { mut entry =>
+        match swap_out_val(mut entry) {
+            .Hash(bhm) => {
+                let mb = move bhm
+                let mhm = mb.take()
+                for i in 2..args.len() {
+                    if mhm.remove(args[i].clone()).is_some() {
+                        removed = removed + 1i64
+                    }
+                }
+                became_empty = mhm.is_empty()
+                mb.set(move mhm)
+                entry.value = EntryValue.Hash(move mb)
+            },
+            other => {
+                entry.value = move other
+                ok = false
+            },
+        }
+    }
+    if !ok { return wrong_type() }
+    if became_empty {
+        let _ = s.remove_key_accounting(args[1])
+    }
+    ok_res(redblood.resp.Value.Integer(removed), removed > 0i64)
+}
+
+fn Store.cmd_hexists(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 3u64 { return wrong_arity("hexists") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Integer(0i64), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .Hash(bh) => {
+                    let has = bh.view().index_of_slice_opt(args[2]).is_some()
+                    ok_res(redblood.resp.Value.Integer(if has { 1i64 } else { 0i64 }), false)
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_hlen(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("hlen") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Integer(0i64), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .Hash(bh) => ok_res(redblood.resp.Value.Integer(bh.view().len().to_i64()), false),
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_hgetall(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("hgetall") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Array(Vec.new<redblood.resp.Value>()), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .Hash(bh) => {
+                    let h = bh.view()
+                    let out = Vec.with_capacity<redblood.resp.Value>(h.len() * 2u64)
+                    h.for_each { k, v =>
+                        out.push(redblood.resp.Value.Bulk(k.clone()))
+                        out.push(redblood.resp.Value.Bulk(v.clone()))
+                    }
+                    ok_res(redblood.resp.Value.Array(move out), false)
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_hkeys_or_vals(mut s: Store, args: [Vec<u8>], want_keys: bool, now: u64) -> ExecResult {
+    if args.len() != 2u64 {
+        return wrong_arity(if want_keys { "hkeys" } else { "hvals" })
+    }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Array(Vec.new<redblood.resp.Value>()), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .Hash(bh) => {
+                    let h = bh.view()
+                    let out = Vec.with_capacity<redblood.resp.Value>(h.len())
+                    if want_keys {
+                        for k in h.keys_view() { out.push(redblood.resp.Value.Bulk(k.clone())) }
+                    } else {
+                        for v in h.values_view() { out.push(redblood.resp.Value.Bulk(v.clone())) }
+                    }
+                    ok_res(redblood.resp.Value.Array(move out), false)
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_hincrby(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 4u64 { return wrong_arity("hincrby") }
+    let .Some(delta) = parse_i64_arg(args[3]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    match s.lookup_live_idx(args[1], now) {
+        .None => {
+            let hm = Map.new<Vec<u8>, Vec<u8>>()
+            hm.insert(args[2].clone(), format_i64_bytes(delta))
+            s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), EntryValue.Hash(Box.new(move hm)), Option.None, now)
+            ok_res(redblood.resp.Value.Integer(delta), true)
+        },
+        .Some(idx) => {
+            let status: u8 = 0u8
+            let result_val: i64 = 0i64
+            s.entries.with_value_mut(idx) { mut entry =>
+                match swap_out_val(mut entry) {
+                    .Hash(bhm) => {
+                        let mb = move bhm
+                        let mhm = mb.take()
+                        match mhm.index_of_slice_opt(args[2]) {
+                            .None => {
+                                mhm.insert(args[2].clone(), format_i64_bytes(delta))
+                                result_val = delta
+                                status = 0u8
+                            },
+                            .Some(fi) => {
+                                match parse_i64_arg(mhm.values_view()[fi]) {
+                                    .None => { status = 2u8 },
+                                    .Some(cur) => match checked_add_i64(cur, delta) {
+                                        .None => { status = 3u8 },
+                                        .Some(next) => {
+                                            mhm.insert(args[2].clone(), format_i64_bytes(next))
+                                            result_val = next
+                                            status = 0u8
+                                        },
+                                    },
+                                }
+                            },
+                        }
+                        mb.set(move mhm)
+                        entry.value = EntryValue.Hash(move mb)
+                    },
+                    other => {
+                        entry.value = move other
+                        status = 1u8
+                    },
+                }
+            }
+            if status == 0u8 {
+                ok_res(redblood.resp.Value.Integer(result_val), true)
+            } else if status == 1u8 {
+                wrong_type()
+            } else if status == 2u8 {
+                err_res("ERR hash value is not an integer")
+            } else {
+                err_res("ERR increment or decrement would overflow")
+            }
+        },
+    }
+}
+
+// ==================== SET COMMANDS (IN-PLACE MUTATION) ====================
+
+fn Store.cmd_sadd(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 3u64 { return wrong_arity("sadd") }
+    let added: i64 = 0i64
+    match s.lookup_live_idx(args[1], now) {
+        .Some(idx) => {
+            let ok = true
+            s.entries.with_value_mut(idx) { mut entry =>
+                match swap_out_val(mut entry) {
+                    .Set(bset) => {
+                        let mb = move bset
+                        let mset = mb.take()
+                        for i in 2..args.len() {
+                            if mset.insert(args[i].clone()) { added = added + 1i64 }
+                        }
+                        mb.set(move mset)
+                        entry.value = EntryValue.Set(move mb)
+                    },
+                    other => {
+                        entry.value = move other
+                        ok = false
+                    },
+                }
+            }
+            if !ok { return wrong_type() }
+        },
+        .None => {
+            let set = Set.new<Vec<u8>>()
+            for i in 2..args.len() {
+                if set.insert(args[i].clone()) { added = added + 1i64 }
+            }
+            s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), EntryValue.Set(Box.new(move set)), Option.None, now)
+        },
+    }
+    ok_res(redblood.resp.Value.Integer(added), added > 0i64)
+}
+
+fn Store.cmd_srem(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 3u64 { return wrong_arity("srem") }
+    let .Some(idx) = s.lookup_live_idx(args[1], now) else {
+        return ok_res(redblood.resp.Value.Integer(0i64), false)
+    }
+    let ok = true
+    let removed: i64 = 0i64
+    let became_empty = false
+    s.entries.with_value_mut(idx) { mut entry =>
+        match swap_out_val(mut entry) {
+            .Set(bset) => {
+                let mb = move bset
+                let mset = mb.take()
+                for i in 2..args.len() {
+                    if mset.remove(args[i].clone()) { removed = removed + 1i64 }
+                }
+                became_empty = mset.is_empty()
+                mb.set(move mset)
+                entry.value = EntryValue.Set(move mb)
+            },
+            other => {
+                entry.value = move other
+                ok = false
+            },
+        }
+    }
+    if !ok { return wrong_type() }
+    if became_empty {
+        let _ = s.remove_key_accounting(args[1])
+    }
+    ok_res(redblood.resp.Value.Integer(removed), removed > 0i64)
+}
+
+fn Store.cmd_sismember(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 3u64 { return wrong_arity("sismember") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Integer(0i64), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .Set(bst) => {
+                    let has = bst.view().contains(args[2])
+                    ok_res(redblood.resp.Value.Integer(if has { 1i64 } else { 0i64 }), false)
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_smembers(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("smembers") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Array(Vec.new<redblood.resp.Value>()), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .Set(bst) => {
+                    let st = bst.view()
+                    let out = Vec.with_capacity<redblood.resp.Value>(st.len())
+                    for item in st.items_view() { out.push(redblood.resp.Value.Bulk(item.clone())) }
+                    ok_res(redblood.resp.Value.Array(move out), false)
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_scard(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("scard") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Integer(0i64), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .Set(bst) => ok_res(redblood.resp.Value.Integer(bst.view().len().to_i64()), false),
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_set_algebra(mut s: Store, args: [Vec<u8>], mode: u8, now: u64) -> ExecResult {
+    if args.len() < 2u64 { return wrong_arity("setop") }
+    for i in 1..args.len() {
+        if s.lookup_live_kv_idx(args[i], s.hash_key(args[i]), now).is_some() {
+            return wrong_type()
+        }
+        if s.lookup_live_idx(args[i], now) is .Some(idx) {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .Set(_) => (),
+                _ => return wrong_type(),
+            }
+        }
+    }
+
+    let acc = Set.new<Vec<u8>>()
+    if mode == 0u8 {
+        for i in 1..args.len() {
+            if s.lookup_live_idx(args[i], now) is .Some(idx) {
+                let vals = s.entries.values_view()
+                if vals[idx].value is .Set(bst) {
+                    for item in bst.view().items_view() { let _ = acc.insert(item.clone()) }
+                }
+            }
+        }
+    } else {
+        if s.lookup_live_idx(args[1], now) is .Some(idx) {
+            let vals = s.entries.values_view()
+            if vals[idx].value is .Set(bst) {
+                for item in bst.view().items_view() { let _ = acc.insert(item.clone()) }
+            }
+        }
+        for i in 2..args.len() {
+            match s.lookup_live_idx(args[i], now) {
+                .None => {
+                    if mode == 1u8 { acc.clear(); break }
+                },
+                .Some(idx) => {
+                    let vals = s.entries.values_view()
+                    if vals[idx].value is .Set(bother) {
+                        let other = bother.view()
+                        if mode == 1u8 {
+                            acc.retain { item => other.contains(item) }
+                        } else {
+                            acc.retain { item => !other.contains(item) }
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<redblood.resp.Value>(acc.len())
+    for item in acc.items_view() { out.push(redblood.resp.Value.Bulk(item.clone())) }
+    ok_res(redblood.resp.Value.Array(move out), false)
+}
+
+// ==================== SORTED SET (CACHED ZSET) COMMANDS ====================
+
+fn Store.cmd_zadd(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 4u64 { return wrong_arity("zadd") }
+    let nx = false
+    let xx = false
+    let gt = false
+    let lt = false
+    let ch = false
+    let i: u64 = 2u64
+
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if redblood.resp.ascii_upper_eq(tok, "NX") { nx = true; i = i + 1u64 }
+        else if redblood.resp.ascii_upper_eq(tok, "XX") { xx = true; i = i + 1u64 }
+        else if redblood.resp.ascii_upper_eq(tok, "GT") { gt = true; i = i + 1u64 }
+        else if redblood.resp.ascii_upper_eq(tok, "LT") { lt = true; i = i + 1u64 }
+        else if redblood.resp.ascii_upper_eq(tok, "CH") { ch = true; i = i + 1u64 }
+        else { break }
+    }
+
+    if nx && xx { return err_res("ERR XX and NX options at the same time are not compatible") }
+    if gt && lt { return err_res("ERR GT, LT, and/or NX options at the same time are not compatible") }
+    if i >= args.len() || (args.len() - i) % 2u64 != 0u64 { return err_res("ERR syntax error") }
+
+    let pairs = Vec.new<ZItem>()
+    let j = i
+    while j < args.len() {
+        let .Some(sc) = parse_f64_arg(args[j]) else {
+            return err_res("ERR value is not a valid float")
+        }
+        pairs.push(ZItem { member: args[j + 1u64].clone(), score: sc })
+        j = j + 2u64
+    }
+
+    let added: i64 = 0i64
+    let changed: i64 = 0i64
+
+    match s.lookup_live_idx(args[1], now) {
+        .Some(idx) => {
+            let ok = true
+            s.entries.with_value_mut(idx) { mut entry =>
+                match swap_out_val(mut entry) {
+                    .ZSet(bz) => {
+                        let mb = move bz
+                        let mz = mb.take()
+                        for item in pairs {
+                            match mz.scores.index_of_slice_opt(item.member) {
+                                .None => {
+                                    if !xx {
+                                        mz.scores.insert(item.member.clone(), item.score)
+                                        added = added + 1i64
+                                        changed = changed + 1i64
+                                        mz.dirty = true
+                                    }
+                                },
+                                .Some(mi) => {
+                                    if !nx {
+                                        let old_score = mz.scores.values_view()[mi]
+                                        let allow = if gt { item.score > old_score } else if lt { item.score < old_score } else { true }
+                                        if allow && item.score != old_score {
+                                            mz.scores.insert(item.member.clone(), item.score)
+                                            changed = changed + 1i64
+                                            mz.dirty = true
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                        mb.set(move mz)
+                        entry.value = EntryValue.ZSet(move mb)
+                    },
+                    other => {
+                        entry.value = move other
+                        ok = false
+                    },
+                }
+            }
+            if !ok { return wrong_type() }
+        },
+        .None => {
+            if !xx {
+                let z = ZSetData.new()
+                for item in move pairs {
+                    let existed = z.scores.index_of_slice_opt(item.member).is_some()
+                    z.scores.insert(move item.member, item.score)
+                    if !existed { added = added + 1i64 }
+                    changed = changed + 1i64
+                    z.dirty = true
+                }
+                if !z.scores.is_empty() {
+                    s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), EntryValue.ZSet(Box.new(move z)), Option.None, now)
+                }
+            }
+        },
+    }
+
+    let res = if ch { changed } else { added }
+    ok_res(redblood.resp.Value.Integer(res), changed > 0i64)
+}
+
+fn Store.cmd_zrem(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 3u64 { return wrong_arity("zrem") }
+    let .Some(idx) = s.lookup_live_idx(args[1], now) else {
+        return ok_res(redblood.resp.Value.Integer(0i64), false)
+    }
+    let ok = true
+    let removed: i64 = 0i64
+    let became_empty = false
+    s.entries.with_value_mut(idx) { mut entry =>
+        match swap_out_val(mut entry) {
+            .ZSet(bz) => {
+                let mb = move bz
+                let mz = mb.take()
+                for i in 2..args.len() {
+                    if mz.scores.remove(args[i].clone()).is_some() {
+                        removed = removed + 1i64
+                        mz.dirty = true
+                    }
+                }
+                became_empty = mz.scores.is_empty()
+                mb.set(move mz)
+                entry.value = EntryValue.ZSet(move mb)
+            },
+            other => {
+                entry.value = move other
+                ok = false
+            },
+        }
+    }
+    if !ok { return wrong_type() }
+    if became_empty {
+        let _ = s.remove_key_accounting(args[1])
+    }
+    ok_res(redblood.resp.Value.Integer(removed), removed > 0i64)
+}
+
+fn Store.cmd_zscore(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 3u64 { return wrong_arity("zscore") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.NullBulk, false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .ZSet(bz) => {
+                    let z = bz.view()
+                    match z.scores.index_of_slice_opt(args[2]) {
+                        .Some(mi) => ok_res(redblood.resp.Value.Bulk(format_f64_bytes(z.scores.values_view()[mi])), false),
+                        .None => ok_res(redblood.resp.Value.NullBulk, false),
+                    }
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_zcard(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 2u64 { return wrong_arity("zcard") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Integer(0i64), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .ZSet(bz) => ok_res(redblood.resp.Value.Integer(bz.view().scores.len().to_i64()), false),
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_zcount(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 4u64 { return wrong_arity("zcount") }
+    let .Some(lo) = parse_score_bound(args[2]) else { return err_res("ERR min or max is not a float") }
+    let .Some(hi) = parse_score_bound(args[3]) else { return err_res("ERR min or max is not a float") }
+    match s.lookup_live_idx(args[1], now) {
+        .None => ok_res(redblood.resp.Value.Integer(0i64), false),
+        .Some(idx) => {
+            let vals = s.entries.values_view()
+            match vals[idx].value {
+                .ZSet(bz) => {
+                    let count: i64 = 0i64
+                    for sc in bz.view().scores.values_view() {
+                        if score_in_bounds(sc, lo, hi) { count = count + 1i64 }
+                    }
+                    ok_res(redblood.resp.Value.Integer(count), false)
+                },
+                _ => wrong_type(),
+            }
+        },
+    }
+}
+
+fn Store.cmd_zrank(mut s: Store, args: [Vec<u8>], rev: bool, now: u64) -> ExecResult {
+    if args.len() != 3u64 { return wrong_arity(if rev { "zrevrank" } else { "zrank" }) }
+    let .Some(idx) = s.lookup_live_idx(args[1], now) else {
+        return ok_res(redblood.resp.Value.NullBulk, false)
+    }
+    let ok = true
+    let found: Option<i64> = Option.None
+    s.entries.with_value_mut(idx) { mut entry =>
+        match swap_out_val(mut entry) {
+            .ZSet(bz) => {
+                let mb = move bz
+                let mz = mb.take()
+                mz.ensure_sorted()
+                let total = mz.sorted.len()
+                // Fast O(log N) binary search via member's known score!
+                if mz.scores.index_of_slice_opt(args[2]) is .Some(mi) {
+                    let target_score = mz.scores.values_view()[mi]
+                    let lo: u64 = 0u64
+                    let hi = total
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2u64
+                        let item = mz.sorted[mid]
+                        let ord = if item.score < target_score {
+                            std.Ordering.Less
+                        } else if item.score > target_score {
+                            std.Ordering.Greater
+                        } else {
+                            std.bytes.cmp(item.member, args[2])
+                        }
+                        match ord {
+                            .Less => { lo = mid + 1u64 },
+                            .Greater => { hi = mid },
+                            .Equal => {
+                                let rank = if rev { (total - 1u64 - mid).to_i64() } else { mid.to_i64() }
+                                found = Option.Some(rank)
+                                break
+                            },
+                        }
+                    }
+                }
+                mb.set(move mz)
+                entry.value = EntryValue.ZSet(move mb)
+            },
+            other => {
+                entry.value = move other
+                ok = false
+            },
+        }
+    }
+    if !ok { return wrong_type() }
+    match found {
+        .Some(r) => ok_res(redblood.resp.Value.Integer(r), false),
+        .None => ok_res(redblood.resp.Value.NullBulk, false),
+    }
+}
+
+fn Store.cmd_zrange(mut s: Store, args: [Vec<u8>], rev: bool, now: u64) -> ExecResult {
+    if args.len() != 4u64 && args.len() != 5u64 {
+        return wrong_arity(if rev { "zrevrange" } else { "zrange" })
+    }
+    let .Some(start_raw) = parse_i64_arg(args[2]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    let .Some(stop_raw) = parse_i64_arg(args[3]) else {
+        return err_res("ERR value is not an integer or out of range")
+    }
+    let with_scores = false
+    if args.len() == 5u64 {
+        if redblood.resp.ascii_upper_eq(args[4], "WITHSCORES") { with_scores = true }
+        else { return err_res("ERR syntax error") }
+    }
+    let .Some(idx) = s.lookup_live_idx(args[1], now) else {
+        return ok_res(redblood.resp.Value.Array(Vec.new<redblood.resp.Value>()), false)
+    }
+    let ok = true
+    let out = Vec.new<redblood.resp.Value>()
+    s.entries.with_value_mut(idx) { mut entry =>
+        match swap_out_val(mut entry) {
+            .ZSet(bz) => {
+                let mb = move bz
+                let mz = mb.take()
+                mz.ensure_sorted()
+                let len = mz.sorted.len()
+                if len > 0u64 {
+                    let st = normalize_index(start_raw, len)
+                    let en = normalize_index(stop_raw, len)
+                    let st_c = if st < 0i64 { 0i64 } else { st }
+                    let en_c = if en >= len.to_i64() { len.to_i64() - 1i64 } else { en }
+                    if st_c <= en_c && st_c < len.to_i64() {
+                        let i = st_c.to_u64()
+                        let end_u = en_c.to_u64()
+                        while i <= end_u {
+                            let pos = if rev { len - 1u64 - i } else { i }
+                            out.push(redblood.resp.Value.Bulk(mz.sorted[pos].member.clone()))
+                            if with_scores {
+                                out.push(redblood.resp.Value.Bulk(format_f64_bytes(mz.sorted[pos].score)))
+                            }
+                            i = i + 1u64
+                        }
+                    }
+                }
+                mb.set(move mz)
+                entry.value = EntryValue.ZSet(move mb)
+            },
+            other => {
+                entry.value = move other
+                ok = false
+            },
+        }
+    }
+    if !ok { return wrong_type() }
+    ok_res(redblood.resp.Value.Array(move out), false)
+}
+
+fn Store.cmd_zrangebyscore(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() < 4u64 { return wrong_arity("zrangebyscore") }
+    let .Some(lo) = parse_score_bound(args[2]) else { return err_res("ERR min or max is not a float") }
+    let .Some(hi) = parse_score_bound(args[3]) else { return err_res("ERR min or max is not a float") }
+    let with_scores = false
+    let skip: i64 = 0i64
+    let left: i64 = -1i64
+    let i: u64 = 4u64
+    while i < args.len() {
+        if redblood.resp.ascii_upper_eq(args[i], "WITHSCORES") {
+            with_scores = true
+            i = i + 1u64
+        } else if redblood.resp.ascii_upper_eq(args[i], "LIMIT") && i + 2u64 < args.len() {
+            let .Some(off) = parse_i64_arg(args[i + 1u64]) else { return err_res("ERR value is not an integer or out of range") }
+            let .Some(n) = parse_i64_arg(args[i + 2u64]) else { return err_res("ERR value is not an integer or out of range") }
+            skip = off
+            left = n
+            i = i + 3u64
+        } else {
+            return err_res("ERR syntax error")
+        }
+    }
+    let .Some(idx) = s.lookup_live_idx(args[1], now) else {
+        return ok_res(redblood.resp.Value.Array(Vec.new<redblood.resp.Value>()), false)
+    }
+    let ok = true
+    let out = Vec.new<redblood.resp.Value>()
+    s.entries.with_value_mut(idx) { mut entry =>
+        match swap_out_val(mut entry) {
+            .ZSet(bz) => {
+                let mb = move bz
+                let mz = mb.take()
+                mz.ensure_sorted()
+                for item in mz.sorted {
+                    if left != 0i64 && skip >= 0i64 && score_in_bounds(item.score, lo, hi) {
+                        if skip > 0i64 {
+                            skip = skip - 1i64
+                            continue
+                        }
+                        left = left - 1i64
+                        out.push(redblood.resp.Value.Bulk(item.member.clone()))
+                        if with_scores {
+                            out.push(redblood.resp.Value.Bulk(format_f64_bytes(item.score)))
+                        }
+                    }
+                }
+                mb.set(move mz)
+                entry.value = EntryValue.ZSet(move mb)
+            },
+            other => {
+                entry.value = move other
+                ok = false
+            },
+        }
+    }
+    if !ok { return wrong_type() }
+    ok_res(redblood.resp.Value.Array(move out), false)
+}
+
+fn Store.cmd_zincrby(mut s: Store, args: [Vec<u8>], now: u64) -> ExecResult {
+    if args.len() != 4u64 { return wrong_arity("zincrby") }
+    let .Some(delta) = parse_f64_arg(args[2]) else {
+        return err_res("ERR value is not a valid float")
+    }
+    match s.lookup_live_idx(args[1], now) {
+        .None => {
+            let z = ZSetData.new()
+            z.scores.insert(args[3].clone(), delta)
+            z.dirty = true
+            s.put_entry_exp(redblood.compact.CompactKey.from_slice(args[1]), EntryValue.ZSet(Box.new(move z)), Option.None, now)
+            ok_res(redblood.resp.Value.Bulk(format_f64_bytes(delta)), true)
+        },
+        .Some(idx) => {
+            let status: u8 = 0u8
+            let next_score: f64 = 0.0f64
+            s.entries.with_value_mut(idx) { mut entry =>
+                match swap_out_val(mut entry) {
+                    .ZSet(bz) => {
+                        let mb = move bz
+                        let mz = mb.take()
+                        let cur = match mz.scores.index_of_slice_opt(args[3]) {
+                            .Some(mi) => mz.scores.values_view()[mi],
+                            .None => 0.0f64,
+                        }
+                        let next = cur + delta
+                        if next != next {
+                            status = 2u8
+                        } else {
+                            mz.scores.insert(args[3].clone(), next)
+                            mz.dirty = true
+                            next_score = next
+                            status = 0u8
+                        }
+                        mb.set(move mz)
+                        entry.value = EntryValue.ZSet(move mb)
+                    },
+                    other => {
+                        entry.value = move other
+                        status = 1u8
+                    },
+                }
+            }
+            if status == 0u8 {
+                ok_res(redblood.resp.Value.Bulk(format_f64_bytes(next_score)), true)
+            } else if status == 1u8 {
+                wrong_type()
+            } else {
+                err_res("ERR resulting score is not a number (NaN)")
+            }
+        },
+    }
+}
+
+// ==================== AOF COMPACTION DUMP ====================
+
+pub fn Store.dump_aof(s: Store, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    let now = now_ms()
+    // The TTLs below are relative to `now`, so record it.
+    redblood.aof.write_timestamp(now, mut out)
+    // 1. Dump string/int keys
+    let handles = Vec.with_capacity<u64>(s.kv.len)
+    s.kv.push_all_handles(mut handles)
+    for idx in handles {
+        let kb = s.kv.slot_key_to_vec(idx)
+        let exp = if s.kv.slot_has_expiry(idx) {
+            s.find_expiry_ms(kb)
+        } else {
+            Option.None<u64>
+        }
+        if !is_expired_at(exp, now) {
+            redblood.resp.write_array_len(3u64, mut out)
+            redblood.resp.write_bulk_str("SET", mut out)
+            redblood.resp.write_bulk(kb, mut out)
+            s.kv.write_slot_resp(idx, mut out)
+            if exp is .Some(ts) {
+                if ts > now {
+                    let rem = ts - now
+                    redblood.resp.write_array_len(3u64, mut out)
+                    redblood.resp.write_bulk_str("PEXPIRE", mut out)
+                    redblood.resp.write_bulk(kb, mut out)
+                    redblood.resp.write_bulk(format_i64_bytes(rem.to_i64()), mut out)
+                }
+            }
+        }
+    }
+    // 2. Dump complex collection keys
+    s.entries.for_each { key, entry =>
+        let exp = if redblood.compact.meta_has_expiry(entry.meta) {
+            s.get_expiry_for_key(key)
+        } else {
+            Option.None<u64>
+        }
+        if !is_expired_at(exp, now) {
+            match entry.value {
+                .InlineStr { w0, w1, len } => {
+                    redblood.resp.write_array_len(3u64, mut out)
+                    redblood.resp.write_bulk_str("SET", mut out)
+                    key.write_bulk(mut out)
+                    redblood.compact.write_inline_bulk(w0, w1, len, mut out)
+                },
+                .Int(n) => {
+                    redblood.resp.write_array_len(3u64, mut out)
+                    redblood.resp.write_bulk_str("SET", mut out)
+                    key.write_bulk(mut out)
+                    redblood.resp.write_bulk(format_i64_bytes(n), mut out)
+                },
+                .Str(b) => {
+                    redblood.resp.write_array_len(3u64, mut out)
+                    redblood.resp.write_bulk_str("SET", mut out)
+                    key.write_bulk(mut out)
+                    redblood.resp.write_bulk(b.view().view_of(), mut out)
+                },
+                .List(bdq) => {
+                    let dq = bdq.view()
+                    if !dq.is_empty() {
+                        redblood.resp.write_array_len(dq.len() + 2u64, mut out)
+                        redblood.resp.write_bulk_str("RPUSH", mut out)
+                        key.write_bulk(mut out)
+                        for i in 0..dq.len() {
+                            if dq.get(i) is .Some(v) {
+                                redblood.resp.write_bulk(v.view_of(), mut out)
+                            }
+                        }
+                    }
+                },
+                .Hash(bh) => {
+                    let h = bh.view()
+                    if !h.is_empty() {
+                        redblood.resp.write_array_len(h.len() * 2u64 + 2u64, mut out)
+                        redblood.resp.write_bulk_str("HSET", mut out)
+                        key.write_bulk(mut out)
+                        h.for_each { f, v =>
+                            redblood.resp.write_bulk(f, mut out)
+                            redblood.resp.write_bulk(v, mut out)
+                        }
+                    }
+                },
+                .Set(bst) => {
+                    let st = bst.view()
+                    if !st.is_empty() {
+                        redblood.resp.write_array_len(st.len() + 2u64, mut out)
+                        redblood.resp.write_bulk_str("SADD", mut out)
+                        key.write_bulk(mut out)
+                        for item in st.items_view() {
+                            redblood.resp.write_bulk(item, mut out)
+                        }
+                    }
+                },
+                .ZSet(bz) => {
+                    let z = bz.view()
+                    if !z.scores.is_empty() {
+                        redblood.resp.write_array_len(z.scores.len() * 2u64 + 2u64, mut out)
+                        redblood.resp.write_bulk_str("ZADD", mut out)
+                        key.write_bulk(mut out)
+                        z.scores.for_each { m, sc =>
+                            redblood.resp.write_bulk(format_f64_bytes(sc), mut out)
+                            redblood.resp.write_bulk(m, mut out)
+                        }
+                    }
+                },
+            }
+            if exp is .Some(ts) {
+                if ts > now {
+                    let rem = ts - now
+                    redblood.resp.write_array_len(3u64, mut out)
+                    redblood.resp.write_bulk_str("PEXPIRE", mut out)
+                    key.write_bulk(mut out)
+                    redblood.resp.write_bulk(format_i64_bytes(rem.to_i64()), mut out)
+                }
+            }
+        }
+    }
+}

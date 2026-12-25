@@ -1,0 +1,2186 @@
+namespace redblood.server
+
+pub struct Config {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 6379u16,
+    pub unix_path: Option<str> = Option.None,
+    pub workers: u64 = 1u64,
+    pub aof_path: Option<str> = Option.None,
+    pub rdb_path: Option<str> = Option.None,
+    pub fsync: redblood.aof.FsyncPolicy = redblood.aof.FsyncPolicy.EverySec,
+    pub max_memory: u64 = 0u64,
+    pub eviction_policy: redblood.store.EvictionPolicy = redblood.store.EvictionPolicy.NoEviction,
+    pub requirepass: Option<str> = Option.None,
+}
+
+pub linear struct ClientConn {
+    pub id: u64,
+    pub fd: std.os.Fd,
+    pub rx: std.bytes.Bytes,
+    pub tx: std.bytes.Bytes,
+    pub tx_off: u64,
+    pub cmd_spans: Vec<redblood.resp.Span>,
+    pub want_write: bool,
+    pub want_read: bool,
+    /// Commands are waiting in `rx` for the client to take its replies.
+    pub stalled: bool,
+    pub closing: bool,
+    pub authenticated: bool,
+    pub name: str,
+    pub in_multi: bool,
+    pub tx_queue: Vec<Vec<Vec<u8>>>,
+    pub tx_queue_bytes: u64,
+    /// A command was refused while queueing, so `EXEC` must refuse the transaction.
+    pub tx_broken: bool,
+    pub subs: Set<Vec<u8>>,
+}
+
+const LISTENER_TOKEN: u64 = 0u64
+const SIGNAL_TOKEN: u64 = 1u64
+const ACC_WAKE_TOKEN: u64 = 2u64
+const UNIX_LISTENER_TOKEN: u64 = 3u64
+const WORKER_WAKE_TOKEN: u64 = 0u64
+const FIRST_CLIENT_ID: u64 = 10u64
+
+const SHUTDOWN_NONE: u64 = 0u64
+const SHUTDOWN_SAVE: u64 = 1u64
+const SHUTDOWN_NOSAVE: u64 = 2u64
+
+const MAX_RX_BUF: u64 = 67108864u64 // 64 MiB per client
+const SMALL_READ_CHUNK: u64 = 4096u64 // 4 KiB initial read chunk keeps 64+ P=1 clients L2-resident!
+const READ_CHUNK: u64 = 1048576u64    // 1 MiB read chunks for giant pipelined bursts
+/// Stop reading a client that has this many reply bytes it hasn't taken yet.
+const TX_HIGH_WATER: u64 = redblood.shard.REPLY_LIMIT
+/// Give a connection's buffer back once it is empty and grew past this.
+const BUF_KEEP: u64 = 8388608u64
+/// `run_batch` finished every frame.
+const ALL_DONE: u64 = 18446744073709551615u64
+
+fn ClientConn.new(id: u64, move fd: std.os.Fd, authenticated: bool) -> ClientConn {
+    ClientConn {
+        id,
+        fd: move fd,
+        rx: std.bytes.Bytes.with_capacity(4096u64),
+        tx: std.bytes.Bytes.with_capacity(4096u64),
+        tx_off: 0u64,
+        cmd_spans: Vec.with_capacity<redblood.resp.Span>(16u64),
+        want_write: false,
+        want_read: true,
+        stalled: false,
+        closing: false,
+        authenticated,
+        name: "",
+        in_multi: false,
+        tx_queue: Vec.new<Vec<Vec<u8>>>(),
+        tx_queue_bytes: 0u64,
+        tx_broken: false,
+        subs: Set.new<Vec<u8>>(),
+    }
+}
+
+/// Adaptive socket drain: starts at 4 KiB (zero L2 cache bloat for P=1/P=16 clients),
+/// automatically steps up to 1 MiB chunks on deep pipelines!
+@inline
+fn drain_socket_adaptive(mut conn: ClientConn) -> bool needs { std.sys.Net } {
+    let chunk: u64 = if conn.rx.cap() >= 65536u64 { READ_CHUNK } else { SMALL_READ_CHUNK }
+    while true {
+        let read_res = try {
+            let n = std.sys.Net.recv_upto(conn.fd, mut conn.rx, chunk)?
+            Option.Some(n)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    Option.None<u64>
+                } else {
+                    return false
+                }
+            }
+        }
+        match read_res {
+            .Some(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                if conn.rx.len() > MAX_RX_BUF {
+                    redblood.resp.write_error("ERR max client input buffer exceeded", mut conn.tx)
+                    conn.closing = true
+                    return true
+                }
+                if n < chunk {
+                    // Kernel socket buffer drained in one syscall — avoid extra EAGAIN syscall!
+                    return true
+                }
+                // Filled the whole chunk -> pipeline burst detected, step up to 1 MiB chunks!
+                chunk = READ_CHUNK
+            },
+            .None => return true,
+        }
+    }
+    true
+}
+
+@inline
+fn ClientConn.has_pending_tx(c: ClientConn) -> bool {
+    c.tx_off < c.tx.len()
+}
+
+fn ClientConn.flush_tx(mut c: ClientConn) -> bool needs { std.sys.Net } {
+    while c.tx_off < c.tx.len() {
+        let res = try {
+            let n = std.sys.Net.send_from(c.fd, c.tx, c.tx_off)?
+            Option.Some(n)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    return true
+                }
+                return false
+            }
+        }
+        match res {
+            .Some(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                c.tx_off = c.tx_off + n
+            },
+            .None => return true,
+        }
+    }
+    c.tx.clear()
+    c.tx_off = 0u64
+    if c.tx.cap() > BUF_KEEP { c.tx = std.bytes.Bytes.with_capacity(4096u64) }
+    true
+}
+
+@inline
+fn ClientConn.over_high_water(c: ClientConn) -> bool {
+    c.tx.len() - c.tx_off >= TX_HIGH_WATER
+}
+
+fn ClientConn.update_interest(mut c: ClientConn, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    // A stalled connection asks for a writable event, which arrives as soon as its replies are gone.
+    let need_write = c.has_pending_tx() || c.stalled
+    let need_read = !c.stalled && !c.over_high_water()
+    if need_write == c.want_write && need_read == c.want_read {
+        return true
+    }
+    let interest = if need_write && need_read {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+    } else if need_write {
+        std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    let ok = try {
+        std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.id }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        c.want_write = need_write
+        c.want_read = need_read
+    }
+    ok
+}
+
+fn take_client(
+    mut clients: Vec<ClientConn>,
+    mut id_to_idx: Map<u64, u64>,
+    id: u64,
+) -> Option<ClientConn> {
+    let .Some(idx) = id_to_idx.remove(id) else {
+        return Option.None
+    }
+    let last_idx = clients.len_linear() - 1u64
+    let conn = try {
+        clients.swap_remove(idx)?
+    } catch {
+        std.NotFound => return Option.None
+    }
+    if idx < last_idx {
+        let moved_id = clients.view_linear()[idx].id
+        id_to_idx.insert(moved_id, idx)
+    }
+    Option.Some(move conn)
+}
+
+fn put_client(
+    mut clients: Vec<ClientConn>,
+    mut id_to_idx: Map<u64, u64>,
+    move conn: ClientConn,
+) {
+    let idx = clients.len_linear()
+    let cid = conn.id
+    clients.push_linear(move conn)
+    id_to_idx.insert(cid, idx)
+}
+
+fn encode_pubsub_message(channel: [u8], payload: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("*3\r\n$7\r\nmessage\r\n$")
+    out.push_u64(channel.len())
+    out.push_str("\r\n")
+    out.push_bytes(channel)
+    out.push_str("\r\n$")
+    out.push_u64(payload.len())
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+}
+
+fn encode_pubsub_ack(kind: str, channel: [u8], count: u64, mut out: std.bytes.Bytes) {
+    out.push_str("*3\r\n$")
+    out.push_u64(kind.len())
+    out.push_str("\r\n")
+    out.push_str(kind)
+    out.push_str("\r\n$")
+    out.push_u64(channel.len())
+    out.push_str("\r\n")
+    out.push_bytes(channel)
+    out.push_str("\r\n:")
+    out.push_u64(count)
+    out.push_str("\r\n")
+}
+
+fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+fn handle_auth_cmd(mut conn: ClientConn, argv: [Vec<u8>], requirepass: Option<str>) {
+    if argv.len() != 2u64 && argv.len() != 3u64 {
+        redblood.resp.write_error("ERR wrong number of arguments for 'auth' command", mut conn.tx)
+        return
+    }
+    match requirepass {
+        .None => {
+            redblood.resp.write_error("ERR Client sent AUTH, but no password is set", mut conn.tx)
+        },
+        .Some(secret) => {
+            let candidate = if argv.len() == 2u64 { argv[1].view_of() } else { argv[2].view_of() }
+            let expected = std.bytes.of_str(secret)
+            if constant_time_eq(candidate, expected) {
+                conn.authenticated = true
+                redblood.resp.write_ok(mut conn.tx)
+            } else {
+                redblood.resp.write_error("WRONGPASS invalid username-password pair or user is disabled.", mut conn.tx)
+            }
+        },
+    }
+}
+
+fn handle_hello_cmd(mut conn: ClientConn, argv: [Vec<u8>], requirepass: Option<str>) {
+    let proto: i64 = 2i64
+    let idx: u64 = 1u64
+    if argv.len() >= 2u64 {
+        let parsed = try {
+            Option.Some(std.num.parse_i64_bytes(argv[1])?)
+        } catch {
+            std.Malformed { .. } | std.Overflow => Option.None<i64>
+        }
+        match parsed {
+            .Some(v) if v == 2i64 || v == 3i64 => {
+                proto = v
+                idx = 2u64
+            },
+            _ => {
+                redblood.resp.write_error("NOPROTO unsupported protocol version", mut conn.tx)
+                return
+            },
+        }
+    }
+    while idx < argv.len() {
+        let opt = argv[idx].view_of()
+        if redblood.resp.ascii_upper_eq(opt, "AUTH") && idx + 2u64 < argv.len() {
+            match requirepass {
+                .None => (),
+                .Some(secret) => {
+                    let expected = std.bytes.of_str(secret)
+                    if constant_time_eq(argv[idx + 2u64], expected) {
+                        conn.authenticated = true
+                    } else {
+                        redblood.resp.write_error("WRONGPASS invalid username-password pair or user is disabled.", mut conn.tx)
+                        return
+                    }
+                },
+            }
+            idx = idx + 3u64
+        } else if redblood.resp.ascii_upper_eq(opt, "SETNAME") && idx + 1u64 < argv.len() {
+            conn.name = std.text.from_utf8_lossy(argv[idx + 1u64])
+            idx = idx + 2u64
+        } else {
+            redblood.resp.write_error("ERR syntax error in HELLO", mut conn.tx)
+            return
+        }
+    }
+    if !conn.authenticated {
+        redblood.resp.write_error("NOAUTH Authentication required.", mut conn.tx)
+        return
+    }
+    // Emit RESP2 array (or RESP3 map `%7\r\n` if proto == 3)
+    if proto == 3i64 {
+        conn.tx.push_str("%7\r\n")
+    } else {
+        redblood.resp.write_array_len(14u64, mut conn.tx)
+    }
+    redblood.resp.write_bulk_str("server", mut conn.tx)
+    redblood.resp.write_bulk_str("redblood", mut conn.tx)
+    redblood.resp.write_bulk_str("version", mut conn.tx)
+    redblood.resp.write_bulk_str("7.2.0-redblood", mut conn.tx)
+    redblood.resp.write_bulk_str("proto", mut conn.tx)
+    redblood.resp.write_int(proto, mut conn.tx)
+    redblood.resp.write_bulk_str("id", mut conn.tx)
+    redblood.resp.write_int(conn.id.to_i64(), mut conn.tx)
+    redblood.resp.write_bulk_str("mode", mut conn.tx)
+    redblood.resp.write_bulk_str("standalone", mut conn.tx)
+    redblood.resp.write_bulk_str("role", mut conn.tx)
+    redblood.resp.write_bulk_str("master", mut conn.tx)
+    redblood.resp.write_bulk_str("modules", mut conn.tx)
+    redblood.resp.write_array_len(0u64, mut conn.tx)
+}
+
+fn handle_unauth_argv(mut conn: ClientConn, argv: [Vec<u8>], requirepass: Option<str>) {
+    if argv.len() == 0u64 {
+        return
+    }
+    let cmd = argv[0].view_of()
+    if redblood.resp.ascii_upper_eq(cmd, "AUTH") {
+        handle_auth_cmd(mut conn, argv, requirepass)
+        return
+    }
+    if redblood.resp.ascii_upper_eq(cmd, "HELLO") {
+        handle_hello_cmd(mut conn, argv, requirepass)
+        return
+    }
+    if redblood.resp.ascii_upper_eq(cmd, "QUIT") {
+        redblood.resp.write_ok(mut conn.tx)
+        conn.closing = true
+        return
+    }
+    redblood.resp.write_error("NOAUTH Authentication required.", mut conn.tx)
+}
+
+fn parse_shutdown_mode(argv: [Vec<u8>]) -> Option<u64> {
+    if argv.len() == 1u64 {
+        return Option.Some(SHUTDOWN_SAVE)
+    }
+    if argv.len() == 2u64 {
+        if redblood.resp.ascii_upper_eq(argv[1], "SAVE") {
+            return Option.Some(SHUTDOWN_SAVE)
+        }
+        if redblood.resp.ascii_upper_eq(argv[1], "NOSAVE") {
+            return Option.Some(SHUTDOWN_NOSAVE)
+        }
+    }
+    Option.None
+}
+
+/// Fast check whether `cmd` is a connection-scoped command (handled by server instead of store).
+@inline
+fn is_connection_cmd(cmd: [u8]) -> bool {
+    let lead = redblood.resp.first_upper_byte(cmd)
+    match lead {
+        65u8 => redblood.resp.ascii_upper_eq(cmd, "AUTH"),
+        66u8 => redblood.resp.ascii_upper_eq(cmd, "BGREWRITEAOF"),
+        67u8 => redblood.resp.ascii_upper_eq(cmd, "CLIENT"),
+        68u8 => redblood.resp.ascii_upper_eq(cmd, "DISCARD"),
+        69u8 => redblood.resp.ascii_upper_eq(cmd, "EXEC"),
+        72u8 => redblood.resp.ascii_upper_eq(cmd, "HELLO"),
+        77u8 => redblood.resp.ascii_upper_eq(cmd, "MULTI"),
+        80u8 => redblood.resp.ascii_upper_eq(cmd, "PUBLISH") || redblood.resp.ascii_upper_eq(cmd, "PUBSUB"),
+        81u8 => redblood.resp.ascii_upper_eq(cmd, "QUIT"),
+        83u8 => redblood.resp.ascii_upper_eq(cmd, "SUBSCRIBE") || redblood.resp.ascii_upper_eq(cmd, "SAVE") || redblood.resp.ascii_upper_eq(cmd, "SHUTDOWN"),
+        85u8 => redblood.resp.ascii_upper_eq(cmd, "UNSUBSCRIBE"),
+        _ => false,
+    }
+}
+
+fn spans_to_argv(buf: [u8], spans: [redblood.resp.Span]) -> Vec<Vec<u8>> {
+    let argv = Vec.with_capacity<Vec<u8>>(spans.len())
+    for sp in spans {
+        argv.push(buf[sp.start..sp.end].to_vec())
+    }
+    argv
+}
+
+/// Bind a non-blocking Unix domain socket listener on `path` (removing any stale socket file).
+fn bind_unix_listener(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let fd = std.sys.Unix.listen(path, 1024i32)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+/// Bind a non-blocking TCP listener on `host:port` and return `(listener_fd, actual_port)`.
+pub fn bind_listener(host: str, port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let ip = std.sys.Ipv4Addr.parse(host)?
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024i32 }
+    let fd = std.sys.Net.listen(addr, opts)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let actual_port = std.sys.Net.local_port(fd)?
+    (move fd, actual_port)
+}
+
+/// Run the Redblood server: single-threaded zero-lock mode (`workers <= 1`)
+/// or multi-core Acceptor + N kqueue/epoll Workers over 64 WyHash shards (`workers > 1`).
+pub fn serve_forever(cfg: Config) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, redblood.snapshot.SnapshotError } {
+    serve_sharded(cfg)?
+}
+
+// ============================================================================
+// MULTI-CORE 64-SHARD ENGINE WITH CROSS-WORKER PUB/SUB, MULTI/EXEC, AUTH, SHUTDOWN
+// ============================================================================
+
+struct PubSubState {
+    channels: Map<Vec<u8>, Set<u64>>,
+}
+
+struct PubSubDelivery {
+    client_id: u64,
+    frame: Vec<u8>,
+}
+
+@inline
+fn pack_sub_id(worker_id: u64, client_id: u64) -> u64 {
+    (worker_id << 56u64) | (client_id & 72057594037927935u64)
+}
+
+@inline
+fn unpack_worker_id(packed: u64) -> u64 {
+    packed >> 56u64
+}
+
+@inline
+fn unpack_client_id(packed: u64) -> u64 {
+    packed & 72057594037927935u64
+}
+
+@inline
+fn load_shutdown(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(flag) { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+@inline
+fn store_shutdown(flag: std.sync.Shared<std.sync.Atomic<u64>>, mode: u64) {
+    std.sync.Shared.with(flag) { a => a.store(mode, std.sync.Ordering.Release) }
+}
+
+/// The log can't be written, so the last commands ran but were not recorded. Stop before their
+/// replies go out: a client must never see OK for a write that a restart would lose.
+fn stop_on_log_failure(what: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("redblood: $what the append-only log failed; stopping before any unlogged write is acknowledged")
+    assert false
+}
+
+/// Appends `bytes` while the caller holds the log's lock. Callers take that lock before they execute
+/// the commands, so the log has the order the shards saw, and a rewrite can't fall between a command
+/// and its record. Lock order is always gates, then log, then shard.
+fn append_locked(mut opt_w: Option<redblood.aof.AofWriter>, bytes: [u8], now: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    if bytes.len() == 0u64 { return }
+    let cur = std.mem.replace(mut opt_w, Option.None)
+    if move cur is .Some(w) {
+        let mw = move w
+        let ok = try { mw.append_raw(bytes, now)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { stop_on_log_failure("writing") }
+        let empty = std.mem.replace(mut opt_w, Option.Some(move mw))
+        if move empty is .Some(extra) { extra.close() }
+    }
+}
+
+/// Runs frames and logs them; the caller holds the gates. Returns how many ran.
+fn run_frames(
+    store: redblood.shard.ShardedStore,
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    has_aof: bool,
+    rx: [u8],
+    frames: [redblood.shard.ParsedFrame],
+    spans: [redblood.resp.Span],
+    now: u64,
+    mut tx: std.bytes.Bytes,
+    mut aof_batch: std.bytes.Bytes,
+    mut scratch: redblood.shard.BatchScratch,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !has_aof {
+        return store.execute_batch(rx, frames, spans, now, mut tx, false, mut aof_batch, mut scratch)
+    }
+    let done: u64 = 0u64
+    std.sync.Shared.with_mutex(shared_aof) { mut opt_w =>
+        done = store.execute_batch(rx, frames, spans, now, mut tx, true, mut aof_batch, mut scratch)
+        append_locked(mut opt_w, aof_batch.view_of(), now)
+    }
+    done
+}
+
+/// Runs the queued frames. Returns `ALL_DONE`, or the `rx` offset of the first frame left over
+/// because the replies reached `TX_HIGH_WATER`.
+fn run_batch(
+    store: redblood.shard.ShardedStore,
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    has_aof: bool,
+    rx: [u8],
+    mut frames: Vec<redblood.shard.ParsedFrame>,
+    mut spans: Vec<redblood.resp.Span>,
+    now: u64,
+    mut tx: std.bytes.Bytes,
+    mut aof_batch: std.bytes.Bytes,
+    mut scratch: redblood.shard.BatchScratch,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if frames.is_empty() { return ALL_DONE }
+    aof_batch.clear()
+    let done: u64 = 0u64
+    // Only generic commands have spans, and only they can touch more than one shard.
+    let alone = false
+    if !spans.is_empty() {
+        for f in frames {
+            if f.shard_id.to_u64() == redblood.shard.SHARD_GLOBAL { alone = true; break }
+        }
+    }
+    if alone {
+        store.with_all_gates() {
+            done = run_frames(store, shared_aof, has_aof, rx, frames, spans, now, mut tx, mut aof_batch, mut scratch)
+        }
+    } else {
+        store.with_own_gate() {
+            done = run_frames(store, shared_aof, has_aof, rx, frames, spans, now, mut tx, mut aof_batch, mut scratch)
+        }
+    }
+    let resume = if done < frames.len() { frames[done].frame_start.to_u64() } else { ALL_DONE }
+    frames.clear()
+    spans.clear()
+    resume
+}
+
+fn run_express(
+    store: redblood.shard.ShardedStore,
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    has_aof: bool,
+    rx: [u8],
+    op: u8,
+    k_start: u64,
+    k_end: u64,
+    v_start: u64,
+    v_end: u64,
+    now: u64,
+    mut tx: std.bytes.Bytes,
+    mut aof_batch: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if op == redblood.resp.OP_PING {
+        redblood.resp.write_pong(mut tx)
+        return
+    }
+    store.with_own_gate() {
+        if has_aof && op != redblood.resp.OP_GET {
+            aof_batch.clear()
+            std.sync.Shared.with_mutex(shared_aof) { mut opt_w =>
+                store.exec_express_fast(rx, op, k_start, k_end, v_start, v_end, now, mut tx, true, mut aof_batch)
+                append_locked(mut opt_w, aof_batch.view_of(), now)
+            }
+        } else {
+            store.exec_express_fast(rx, op, k_start, k_end, v_start, v_end, now, mut tx, false, mut aof_batch)
+        }
+    }
+}
+
+/// Runs `cmds` with no other client's commands in between.
+fn run_argvs(
+    store: redblood.shard.ShardedStore,
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    has_aof: bool,
+    cmds: [Vec<Vec<u8>>],
+    now: u64,
+    mut tx: std.bytes.Bytes,
+    mut aof_batch: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    store.with_all_gates() {
+        if has_aof {
+            run_argvs_logged(store, shared_aof, cmds, now, mut tx, mut aof_batch)
+        } else {
+            for argv in cmds { let _ = store.exec_single_argv(argv, now, mut tx) }
+        }
+    }
+}
+
+/// Runs and logs `cmds`; the caller holds every gate. A transaction is logged between `MULTI` and
+/// `EXEC`, so replay runs all of it or none.
+fn run_argvs_logged(
+    store: redblood.shard.ShardedStore,
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    cmds: [Vec<Vec<u8>>],
+    now: u64,
+    mut tx: std.bytes.Bytes,
+    mut aof_batch: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    aof_batch.clear()
+    std.sync.Shared.with_mutex(shared_aof) { mut opt_w =>
+        let framed = cmds.len() > 1u64
+        if framed { aof_batch.push_str("*1\r\n$$5\r\nMULTI\r\n") }
+        let before = aof_batch.len()
+        for argv in cmds {
+            if store.exec_single_argv(argv, now, mut tx) { redblood.resp.encode_command(argv, mut aof_batch) }
+        }
+        if aof_batch.len() > before {
+            if framed { aof_batch.push_str("*1\r\n$$4\r\nEXEC\r\n") }
+            append_locked(mut opt_w, aof_batch.view_of(), now)
+        }
+    }
+}
+
+fn sync_shared_aof(
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    now: u64,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sync.Shared.with_mutex(shared_aof) { mut opt_w =>
+        let cur = std.mem.replace(mut opt_w, Option.None)
+        if move cur is .Some(w) {
+            let mw = move w
+            let ok = try { mw.maybe_sync_at(now)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { stop_on_log_failure("syncing") }
+            let empty = std.mem.replace(mut opt_w, Option.Some(move mw))
+            if move empty is .Some(extra) { extra.close() }
+        }
+    }
+}
+
+fn close_shared_aof(
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(shared_aof) { mut opt_w =>
+        let cur = std.mem.replace(mut opt_w, Option.None)
+        if move cur is .Some(w) {
+            w.close()
+        }
+    }
+}
+
+/// Compacts the log while every worker waits, so it holds one point in time.
+fn rewrite_shared_aof(
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    path: str,
+    policy: redblood.aof.FsyncPolicy,
+    store: redblood.shard.ShardedStore,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let err_msg: Option<str> = Option.None
+    store.with_all_gates() { err_msg = rewrite_gated(shared_aof, path, policy, store) }
+    err_msg
+}
+
+fn rewrite_gated(
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    path: str,
+    policy: redblood.aof.FsyncPolicy,
+    store: redblood.shard.ShardedStore,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let err_msg: Option<str> = Option.None
+    std.sync.Shared.with_mutex(shared_aof) { mut opt_w =>
+        let cur = std.mem.replace(mut opt_w, Option.None)
+        let active_policy = match move cur {
+            .Some(w) => {
+                let p = w.policy
+                w.close()
+                p
+            },
+            .None => policy,
+        }
+        err_msg = try {
+            let _ = store.rewrite_aof(path)?
+            Option.None
+        } catch {
+            std.sys.IoError { path: ep, .. } => Option.Some("ERR AOF rewrite failed on $ep")
+        }
+        let reopened = try {
+            Option.Some(redblood.aof.AofWriter.open(path, active_policy)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None<redblood.aof.AofWriter>
+        }
+        if reopened.is_none() { stop_on_log_failure("reopening") }
+        let prev = std.mem.replace(mut opt_w, move reopened)
+        if move prev is .Some(extra) { extra.close() }
+    }
+    err_msg
+}
+
+linear struct WorkerPending {
+    worker_id: u64,
+    poller: std.sys.Poller,
+    fd_inbox: std.sync.Channel<std.os.Fd>,
+    ps_inbox: std.sync.Channel<PubSubDelivery>,
+}
+
+linear struct WorkerInit {
+    worker_id: u64,
+    poller: std.sys.Poller,
+    fd_inbox: std.sync.Channel<std.os.Fd>,
+    ps_inbox: std.sync.Channel<PubSubDelivery>,
+    ps_sinks: Vec<std.sync.Sink<PubSubDelivery>>,
+    ps_wakers: Vec<std.sys.Waker>,
+    store: redblood.shard.ShardedStore,
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    pubsub: std.sync.Shared<std.sync.Mutex<PubSubState>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+    acc_waker: std.sys.Waker,
+}
+
+fn destroy_worker_init(move wi: WorkerInit) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let WorkerInit {
+        poller,
+        fd_inbox,
+        ps_inbox,
+        ps_sinks,
+        ps_wakers,
+        store,
+        shared_aof,
+        pubsub,
+        shutdown,
+        acc_waker,
+        ..
+    } = move wi
+    let mp = move poller
+    let _ = try { std.sys.Poll.close(mut mp)?; true } catch { std.sys.IoError { .. } => false }
+    std.sync.Channel.close_drain(move fd_inbox) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move ps_inbox) { move _ => () }
+    Vec.drain_with(move ps_sinks) { move sk => std.sync.Sink.release(move sk) }
+    Vec.drain_with(move ps_wakers) { move wk => wk.release() }
+    store.release()
+    std.sync.Shared.release_mutex_with(move shared_aof) { move opt_w =>
+        if move opt_w is .Some(w) { w.close() }
+    }
+    std.sync.Shared.release_mutex(move pubsub)
+    std.sync.Shared.release_atomic(move shutdown)
+    acc_waker.release()
+}
+
+fn close_client_sharded(
+    worker_id: u64,
+    move conn: ClientConn,
+    mut poller: std.sys.Poller,
+    pubsub: std.sync.Shared<std.sync.Mutex<PubSubState>>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let ClientConn { id, fd, subs, .. } = move conn
+    if !subs.is_empty() {
+        let packed = pack_sub_id(worker_id, id)
+        std.sync.Shared.with_mutex(pubsub) { mut ps =>
+            for ch in subs.items_view() {
+                if ps.channels.remove(ch.clone()) is .Some(s) {
+                    let ms = move s
+                    let _ = ms.remove(packed)
+                    if !ms.is_empty() {
+                        ps.channels.insert(ch.clone(), move ms)
+                    }
+                }
+            }
+        }
+    }
+    let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn queue_in_multi(mut conn: ClientConn, move argv: Vec<Vec<u8>>) {
+    let name = std.text.from_utf8_lossy(argv[0])
+    let refusal: Option<str> = match redblood.commands.check(argv) {
+        .Ok => Option.None,
+        .Unknown => Option.Some("ERR unknown command '$name'"),
+        .WrongArity => Option.Some("ERR wrong number of arguments for '${std.text.lower(name)}' command"),
+        .NotInMulti => Option.Some("ERR $name is not supported inside MULTI"),
+    }
+    for a in argv { conn.tx_queue_bytes = conn.tx_queue_bytes + a.len() + 32u64 }
+    if refusal.is_none() && conn.tx_queue_bytes > MAX_RX_BUF {
+        refusal = Option.Some("ERR transaction is larger than 64 MiB")
+    }
+    match refusal {
+        .None => {
+            conn.tx_queue.push(move argv)
+            redblood.resp.write_simple("QUEUED", mut conn.tx)
+        },
+        .Some(msg) => {
+            conn.tx_broken = true
+            conn.tx_queue.clear()
+            redblood.resp.write_error(msg, mut conn.tx)
+        },
+    }
+}
+
+fn dispatch_connection_cmd_sharded(
+    worker_id: u64,
+    mut conn: ClientConn,
+    move argv: Vec<Vec<u8>>,
+    store: redblood.shard.ShardedStore,
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    pubsub: std.sync.Shared<std.sync.Mutex<PubSubState>>,
+    ps_sinks: Vec<std.sync.Sink<PubSubDelivery>>,
+    ps_wakers: Vec<std.sys.Waker>,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+    acc_waker: std.sys.Waker,
+    cfg: Config,
+    has_aof: bool,
+    mut clients: Vec<ClientConn>,
+    mut id_to_idx: Map<u64, u64>,
+    mut poller: std.sys.Poller,
+    mut aof_batch: std.bytes.Bytes,
+    now: u64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if argv.len() == 0u64 {
+        return
+    }
+    if !conn.authenticated {
+        handle_unauth_argv(mut conn, argv, cfg.requirepass)
+        return
+    }
+    let cmd = argv[0].view_of()
+
+    if redblood.resp.ascii_upper_eq(cmd, "AUTH") {
+        handle_auth_cmd(mut conn, argv, cfg.requirepass)
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "HELLO") {
+        handle_hello_cmd(mut conn, argv, cfg.requirepass)
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "QUIT") {
+        redblood.resp.write_ok(mut conn.tx)
+        conn.closing = true
+        return
+    }
+
+    if conn.in_multi && !redblood.resp.ascii_upper_eq(cmd, "MULTI") && !redblood.resp.ascii_upper_eq(cmd, "EXEC") && !redblood.resp.ascii_upper_eq(cmd, "DISCARD") {
+        queue_in_multi(mut conn, move argv)
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "SHUTDOWN") {
+        match parse_shutdown_mode(argv) {
+            .Some(mode) => {
+                store_shutdown(shutdown, mode)
+                acc_waker.wake()
+                conn.closing = true
+            },
+            .None => {
+                redblood.resp.write_error("ERR syntax error", mut conn.tx)
+            },
+        }
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "CLIENT") {
+        if argv.len() >= 2u64 {
+            let sub = argv[1].view_of()
+            if redblood.resp.ascii_upper_eq(sub, "ID") {
+                redblood.resp.write_int(conn.id.to_i64(), mut conn.tx)
+                return
+            }
+            if redblood.resp.ascii_upper_eq(sub, "SETNAME") && argv.len() == 3u64 {
+                conn.name = std.text.from_utf8_lossy(argv[2])
+                redblood.resp.write_ok(mut conn.tx)
+                return
+            }
+            if redblood.resp.ascii_upper_eq(sub, "GETNAME") {
+                if conn.name.is_empty() {
+                    redblood.resp.write_null_bulk(mut conn.tx)
+                } else {
+                    redblood.resp.write_bulk_str(conn.name, mut conn.tx)
+                }
+                return
+            }
+        }
+        redblood.resp.write_ok(mut conn.tx)
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "SUBSCRIBE") {
+        if argv.len() < 2u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'subscribe' command", mut conn.tx)
+            return
+        }
+        let packed = pack_sub_id(worker_id, conn.id)
+        std.sync.Shared.with_mutex(pubsub) { mut ps =>
+            for i in 1..argv.len() {
+                let ch = argv[i].clone()
+                let _ = conn.subs.insert(ch.clone())
+                let set = match ps.channels.remove(ch.clone()) {
+                    .Some(s) => move s,
+                    .None => Set.new<u64>(),
+                }
+                let _ = set.insert(packed)
+                ps.channels.insert(move ch, move set)
+                encode_pubsub_ack("subscribe", argv[i], conn.subs.len(), mut conn.tx)
+            }
+        }
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "UNSUBSCRIBE") {
+        let packed = pack_sub_id(worker_id, conn.id)
+        if argv.len() == 1u64 {
+            let all = conn.subs.items()
+            if all.len() == 0u64 {
+                encode_pubsub_ack("unsubscribe", std.bytes.of_str(""), 0u64, mut conn.tx)
+            } else {
+                std.sync.Shared.with_mutex(pubsub) { mut ps =>
+                    for ch in move all {
+                        let _ = conn.subs.remove(ch)
+                        if ps.channels.remove(ch.clone()) is .Some(s) {
+                            let ms = move s
+                            let _ = ms.remove(packed)
+                            if !ms.is_empty() {
+                                ps.channels.insert(ch.clone(), move ms)
+                            }
+                        }
+                        encode_pubsub_ack("unsubscribe", ch, conn.subs.len(), mut conn.tx)
+                    }
+                }
+            }
+        } else {
+            std.sync.Shared.with_mutex(pubsub) { mut ps =>
+                for i in 1..argv.len() {
+                    let _ = conn.subs.remove(argv[i])
+                    if ps.channels.remove(argv[i].clone()) is .Some(s) {
+                        let ms = move s
+                        let _ = ms.remove(packed)
+                        if !ms.is_empty() {
+                            ps.channels.insert(argv[i].clone(), move ms)
+                        }
+                    }
+                    encode_pubsub_ack("unsubscribe", argv[i], conn.subs.len(), mut conn.tx)
+                }
+            }
+        }
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "PUBLISH") {
+        if argv.len() != 3u64 {
+            redblood.resp.write_error("ERR wrong number of arguments for 'publish' command", mut conn.tx)
+            return
+        }
+        let targets = Vec.new<u64>()
+        std.sync.Shared.with_mutex(pubsub) { mut ps =>
+            if ps.channels.index_of_slice_opt(argv[1]) is .Some(ci) {
+                let sets = ps.channels.values_view()
+                for packed in sets[ci].items_view() {
+                    targets.push(packed)
+                }
+            }
+        }
+        let delivered: i64 = 0i64
+        let msg_bytes = std.bytes.Bytes.with_capacity(argv[1].len() + argv[2].len() + 64u64)
+        encode_pubsub_message(argv[1], argv[2], mut msg_bytes)
+        let msg_slice = msg_bytes.view_of()
+        let sink_view = ps_sinks.view_linear()
+        let wake_view = ps_wakers.view_linear()
+
+        for packed in move targets {
+            let tw = unpack_worker_id(packed)
+            let tc = unpack_client_id(packed)
+            if tw == worker_id && tc == conn.id {
+                conn.tx.push_bytes(msg_slice)
+                delivered = delivered + 1i64
+            } else if tw == worker_id {
+                if take_client(mut clients, mut id_to_idx, tc) is .Some(sub_conn) {
+                    let sc = move sub_conn
+                    sc.tx.push_bytes(msg_slice)
+                    let alive = sc.flush_tx() && sc.update_interest(mut poller)
+                    delivered = delivered + 1i64
+                    if alive {
+                        put_client(mut clients, mut id_to_idx, move sc)
+                    } else {
+                        close_client_sharded(worker_id, move sc, mut poller, pubsub)
+                    }
+                }
+            } else if tw < sink_view.len() {
+                let deliv = PubSubDelivery { client_id: tc, frame: msg_slice.to_vec() }
+                match sink_view[tw].try_send(move deliv) {
+                    .Ok(_) => {
+                        wake_view[tw].wake()
+                        delivered = delivered + 1i64
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+        redblood.resp.write_int(delivered, mut conn.tx)
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "PUBSUB") {
+        if argv.len() >= 2u64 && redblood.resp.ascii_upper_eq(argv[1], "CHANNELS") {
+            let out = Vec.new<redblood.resp.Value>()
+            std.sync.Shared.with_mutex(pubsub) { mut ps =>
+                for k in ps.channels.keys_view() {
+                    if argv.len() >= 3u64 {
+                        if redblood.glob.matches(argv[2], k) {
+                            out.push(redblood.resp.Value.Bulk(k.clone()))
+                        }
+                    } else {
+                        out.push(redblood.resp.Value.Bulk(k.clone()))
+                    }
+                }
+            }
+            redblood.resp.encode(redblood.resp.Value.Array(move out), mut conn.tx)
+            return
+        }
+        if argv.len() >= 2u64 && redblood.resp.ascii_upper_eq(argv[1], "NUMSUB") {
+            redblood.resp.write_array_len((argv.len() - 2u64) * 2u64, mut conn.tx)
+            std.sync.Shared.with_mutex(pubsub) { mut ps =>
+                for i in 2..argv.len() {
+                    redblood.resp.write_bulk(argv[i], mut conn.tx)
+                    let n: i64 = match ps.channels.index_of_slice_opt(argv[i]) {
+                        .Some(ci) => ps.channels.values_view()[ci].len().to_i64(),
+                        .None => 0i64,
+                    }
+                    redblood.resp.write_int(n, mut conn.tx)
+                }
+            }
+            return
+        }
+        redblood.resp.write_error("ERR unknown PUBSUB subcommand", mut conn.tx)
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "MULTI") {
+        if conn.in_multi {
+            redblood.resp.write_error("ERR MULTI calls can not be nested", mut conn.tx)
+        } else {
+            conn.in_multi = true
+            conn.tx_broken = false
+            conn.tx_queue.clear()
+            conn.tx_queue_bytes = 0u64
+            redblood.resp.write_ok(mut conn.tx)
+        }
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "DISCARD") {
+        if !conn.in_multi {
+            redblood.resp.write_error("ERR DISCARD without MULTI", mut conn.tx)
+        } else {
+            conn.in_multi = false
+            conn.tx_queue.clear()
+            redblood.resp.write_ok(mut conn.tx)
+        }
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "EXEC") {
+        if !conn.in_multi {
+            redblood.resp.write_error("ERR EXEC without MULTI", mut conn.tx)
+            return
+        }
+        conn.in_multi = false
+        let queued = std.mem.take(mut conn.tx_queue)
+        if conn.tx_broken {
+            redblood.resp.write_error("EXECABORT Transaction discarded because of previous errors.", mut conn.tx)
+            return
+        }
+        redblood.resp.write_array_len(queued.len(), mut conn.tx)
+        run_argvs(store, shared_aof, has_aof, queued, now, mut conn.tx, mut aof_batch)
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "SAVE") {
+        if cfg.rdb_path is .Some(rdb) {
+            let err_msg: Option<str> = Option.None
+            store.with_all_gates() {
+                err_msg = try {
+                    let _ = redblood.snapshot.save_sharded(rdb, store)?
+                    Option.None
+                } catch {
+                    std.sys.IoError { path: ep, .. } => Option.Some("ERR RDB save failed on $ep")
+                }
+            }
+            match err_msg {
+                .None => redblood.resp.write_ok(mut conn.tx),
+                .Some(m) => redblood.resp.write_error(m, mut conn.tx),
+            }
+            return
+        }
+        if cfg.aof_path is .Some(path) {
+            match rewrite_shared_aof(shared_aof, path, cfg.fsync, store) {
+                .None => redblood.resp.write_ok(mut conn.tx),
+                .Some(m) => redblood.resp.write_error(m, mut conn.tx),
+            }
+            return
+        }
+        redblood.resp.write_ok(mut conn.tx)
+        return
+    }
+
+    if redblood.resp.ascii_upper_eq(cmd, "BGREWRITEAOF") {
+        if cfg.aof_path is .Some(path) {
+            match rewrite_shared_aof(shared_aof, path, cfg.fsync, store) {
+                .None => redblood.resp.write_ok(mut conn.tx),
+                .Some(m) => redblood.resp.write_error(m, mut conn.tx),
+            }
+        } else {
+            redblood.resp.write_ok(mut conn.tx)
+        }
+        return
+    }
+
+    run_argvs(store, shared_aof, has_aof, [argv], now, mut conn.tx, mut aof_batch)
+}
+
+const PONG_64X: str = "+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n"
+const PONG_8X: str = "+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n+PONG\r\n"
+
+@inline
+@overflow(wrap)
+pub fn write_pongs_pub(count: u64, mut out: std.bytes.Bytes) {
+    write_pongs(count, mut out)
+}
+
+@inline
+@overflow(wrap)
+fn write_pongs(count: u64, mut out: std.bytes.Bytes) {
+    out.reserve(count * 7u64)
+    let rem = count
+    while rem >= 64u64 {
+        out.push_str(PONG_64X)
+        rem = rem - 64u64
+    }
+    while rem >= 8u64 {
+        out.push_str(PONG_8X)
+        rem = rem - 8u64
+    }
+    while rem > 0u64 {
+        out.push_str("+PONG\r\n")
+        rem = rem - 1u64
+    }
+}
+
+fn sharded_worker_loop(
+    move wi: WorkerInit,
+    num_workers: u64,
+    cfg: Config,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let WorkerInit {
+        worker_id,
+        poller,
+        fd_inbox,
+        ps_inbox,
+        ps_sinks,
+        ps_wakers,
+        store,
+        shared_aof,
+        pubsub,
+        shutdown,
+        acc_waker,
+    } = move wi
+    let mp = move poller
+    let has_aof = cfg.aof_path.is_some()
+    let default_authed = cfg.requirepass.is_none()
+
+    defer {
+        let _ = try { std.sys.Poll.close(mut mp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    defer {
+        std.sync.Channel.close_drain(move fd_inbox) { move fd => std.sys.Net.close_quiet(move fd) }
+        std.sync.Channel.close_drain(move ps_inbox) { move _ => () }
+        Vec.drain_with(move ps_sinks) { move sk => std.sync.Sink.release(move sk) }
+        Vec.drain_with(move ps_wakers) { move wk => wk.release() }
+        store.release()
+        std.sync.Shared.release_mutex_with(move shared_aof) { move opt_w =>
+            if move opt_w is .Some(w) { w.close() }
+        }
+        std.sync.Shared.release_mutex(move pubsub)
+        std.sync.Shared.release_atomic(move shutdown)
+        acc_waker.release()
+    }
+
+    let clients = Vec.new_linear<ClientConn>()
+    let id_to_idx = Map.new<u64, u64>()
+    let events = Vec.with_capacity<std.sys.PollEvent>(256u64)
+    let next_id: u64 = FIRST_CLIENT_ID
+    let last_cron_ms = redblood.store.now_ms()
+
+    // Per-worker reusable zero-alloc pipeline batch buffers!
+    let batch_frames = Vec.with_capacity<redblood.shard.ParsedFrame>(1024u64)
+    let batch_spans = Vec.with_capacity<redblood.resp.Span>(4096u64)
+    let tmp_spans = Vec.with_capacity<redblood.resp.Span>(16u64)
+    let aof_batch = std.bytes.Bytes.with_capacity(4096u64)
+    let scratch = redblood.shard.BatchScratch.new()
+    scratch.shard_offset = (worker_id * 8u64) & 63u64
+    // Adaptive cross-connection microbatch buffers (active ONLY when >= 2 clients are readable in the same tick!)
+    let x_buf = std.bytes.Bytes.with_capacity(65536u64)
+    let x_frames = Vec.with_capacity<redblood.shard.XFrame>(512u64)
+    let x_fstart = Vec.with_capacity<u64>(32u64)
+    let x_fend = Vec.with_capacity<u64>(32u64)
+    let x_flags = Vec.with_capacity<u8>(32u64)
+    let ev_done = Vec.with_capacity<bool>(256u64)
+
+    defer {
+        Vec.drain_with(move clients) { move c =>
+            let ClientConn { fd, .. } = move c
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+
+    while load_shutdown(shutdown) == SHUTDOWN_NONE {
+        events.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut mp, mut events, Option.Some(100000000u64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+
+        if load_shutdown(shutdown) != SHUTDOWN_NONE {
+            break
+        }
+
+        let tick_now_ms = redblood.store.now_ms()
+
+        // 3-Tier Adaptive Workload Scheduler:
+        // - Tier 1 (EXPRESS): Single commands / tiny bursts (<= 256B) execute inline immediately and flush
+        //   before touching the next client -> minimal P=1 tail latency, zero staging copy!
+        // - Tier 2 (MICROBATCH): Only engaged when >= 2 clients arrive with multi-command payloads (> 256B)
+        //   in the same Poll.wait tick, coalescing them into one shard-bucketed 4-way pipelined pass!
+        // - Tier 3 (BULK): Deep single-connection pipelines (>= 24 commands) use full 64-shard bucketing + pipe4!
+        let ready_clients: u64 = 0u64
+        ev_done.clear()
+        for ev in events {
+            ev_done.push(false)
+            if ev.token.raw != WORKER_WAKE_TOKEN && ev.readable && !ev.error {
+                ready_clients = ready_clients + 1u64
+            }
+        }
+
+        if ready_clients >= 2u64 {
+            x_buf.clear()
+            x_frames.clear()
+            x_fstart.clear()
+            x_fend.clear()
+            x_flags.clear()
+            let ready_conns = Vec.new_linear<ClientConn>()
+            let ccount: u64 = 0u64
+
+            for ei in 0..events.len() {
+                if ccount >= 32u64 { break }
+                let ev = events[ei]
+                let tok = ev.token.raw
+                if tok != WORKER_WAKE_TOKEN && ev.readable && !ev.error {
+                    let eligible = match id_to_idx.lookup(tok) {
+                        .Some(cidx) => {
+                            let cv = clients.view_linear()
+                            cv[cidx].authenticated && !cv[cidx].in_multi && !cv[cidx].closing && !cv[cidx].stalled && !cv[cidx].over_high_water()
+                        },
+                        .None => false,
+                    }
+                    if eligible {
+                        if take_client(mut clients, mut id_to_idx, tok) is .Some(taken) {
+                            let conn = move taken
+                            let alive = drain_socket_adaptive(mut conn)
+                            let rx_len = conn.rx.len()
+
+                            // TIER 1 EXPRESS BYPASS: if this client sent a single fast command (P=1) or tiny
+                            // payload (<= 256B), execute & flush IMMEDIATELY — never hold it hostage in xbatch!
+                            if alive && !conn.closing && rx_len > 0u64 && rx_len <= 256u64 {
+                                let rx_view = conn.rx.view_of()
+                                match redblood.resp.parse_fast_cmd(rx_view, mut tmp_spans) {
+                                    .Fast { op, consumed, k_start, k_end, v_start, v_end } if consumed == rx_len => {
+                                        run_express(store, shared_aof, has_aof, rx_view, op, k_start, k_end, v_start, v_end, tick_now_ms, mut conn.tx, mut aof_batch)
+                                        conn.rx.clear()
+                                        if !conn.flush_tx() { alive = false }
+                                        if ev.hangup && !conn.has_pending_tx() { alive = false }
+                                        ev_done[ei] = true
+                                        if alive && conn.update_interest(mut mp) {
+                                            put_client(mut clients, mut id_to_idx, move conn)
+                                        } else {
+                                            close_client_sharded(worker_id, move conn, mut mp, pubsub)
+                                        }
+                                        continue
+                                    },
+                                    _ => (),
+                                }
+                            }
+
+                            // TIER 3 BULK BYPASS: large pipelines (>= 512B) bypass Tier 2 x_buf copying and execute
+                            // directly on the zero-alloc 32-way vectorized SoA engine (`try_exec_fast_soa_batch`)!
+                            if alive && !conn.closing && !has_aof && rx_len >= 512u64 && conn.rx.view_of()[0] == 42u8 {
+                                let rx_view = conn.rx.view_of()
+                                let soa_used: u64 = 0u64
+                                store.with_own_gate() { soa_used = store.try_exec_fast_soa_batch(rx_view, 0u64, tick_now_ms, mut conn.tx, mut scratch) }
+                                if soa_used > 0u64 {
+                                    conn.rx.consume(soa_used)
+                                    if conn.rx.is_empty() {
+                                        if !conn.flush_tx() { alive = false }
+                                        if ev.hangup && !conn.has_pending_tx() { alive = false }
+                                        ev_done[ei] = true
+                                        if alive && conn.update_interest(mut mp) {
+                                            put_client(mut clients, mut id_to_idx, move conn)
+                                        } else {
+                                            close_client_sharded(worker_id, move conn, mut mp, pubsub)
+                                        }
+                                        continue
+                                    }
+                                    put_client(mut clients, mut id_to_idx, move conn)
+                                    continue
+                                }
+                            }
+
+                            // TIER 2 MICROBATCH: aggregate multi-command payloads across ready connections!
+                            let f_start = x_frames.len()
+                            let consumed_fast: u64 = 0u64
+                            let rx_view = conn.rx.view_of()
+                            let base_off = x_buf.len()
+                            while !conn.closing && consumed_fast < rx_len {
+                                let rem = rx_view[consumed_fast..rx_len]
+                                match redblood.resp.parse_fast_cmd(rem, mut tmp_spans) {
+                                    .Fast { op, consumed, k_start, k_end, v_start, v_end } => {
+                                        let fs = base_off + consumed_fast
+                                        let fe = fs + consumed
+                                        consumed_fast = consumed_fast + consumed
+                                        if op == redblood.resp.OP_PING {
+                                            x_frames.push(redblood.shard.XFrame {
+                                                key_hash: 0u64,
+                                                frame_start: fs.to_u32(),
+                                                frame_end: fe.to_u32(),
+                                                k_start: 0u32,
+                                                k_end: 0u32,
+                                                v_start: 0u32,
+                                                v_end: 0u32,
+                                                conn_idx: ccount.to_u16(),
+                                                op,
+                                                shard_id: redblood.shard.SHARD_LOCKFREE.to_u8(),
+                                            })
+                                        } else {
+                                            let ks_rel = (fs - base_off) + k_start
+                                            let ke_rel = (fs - base_off) + k_end
+                                            let kh = redblood.compact.hash_key_seeded(rx_view[ks_rel..ke_rel], store.seed)
+                                            let sid = redblood.shard.shard_for_hash(kh)
+                                            x_frames.push(redblood.shard.XFrame {
+                                                key_hash: kh,
+                                                frame_start: fs.to_u32(),
+                                                frame_end: fe.to_u32(),
+                                                k_start: (fs + k_start).to_u32(),
+                                                k_end: (fs + k_end).to_u32(),
+                                                v_start: (fs + v_start).to_u32(),
+                                                v_end: (fs + v_end).to_u32(),
+                                                conn_idx: ccount.to_u16(),
+                                                op,
+                                                shard_id: sid.to_u8(),
+                                            })
+                                        }
+                                    },
+                                    _ => break,
+                                }
+                            }
+                            if consumed_fast > 0u64 {
+                                x_buf.push_bytes(rx_view[0..consumed_fast])
+                                conn.rx.consume(consumed_fast)
+                            }
+                            let fully_handled = conn.rx.is_empty()
+                            if fully_handled {
+                                ev_done[ei] = true
+                            }
+                            let fl: u8 = (if alive { 1u8 } else { 0u8 })
+                                | (if ev.hangup { 2u8 } else { 0u8 })
+                                | (if fully_handled { 4u8 } else { 0u8 })
+                            x_fstart.push(f_start)
+                            x_fend.push(x_frames.len())
+                            x_flags.push(fl)
+                            ready_conns.push_linear(move conn)
+                            ccount = ccount + 1u64
+                        }
+                    }
+                }
+            }
+
+            if !x_frames.is_empty() {
+                aof_batch.clear()
+                store.with_own_gate() {
+                    if has_aof {
+                        std.sync.Shared.with_mutex(shared_aof) { mut opt_w =>
+                            store.execute_xbatch(x_buf.view_of(), x_frames, tick_now_ms, true, mut aof_batch, mut scratch)
+                            append_locked(mut opt_w, aof_batch.view_of(), tick_now_ms)
+                        }
+                    } else {
+                        store.execute_xbatch(x_buf.view_of(), x_frames, tick_now_ms, false, mut aof_batch, mut scratch)
+                    }
+                }
+            }
+
+            let rview = scratch.reply_buf.view_of()
+            let ci: u64 = 0u64
+            for conn_item in move ready_conns {
+                let conn = move conn_item
+                let fs = x_fstart[ci]
+                let fe = x_fend[ci]
+                let fl = x_flags[ci]
+                let alive = (fl & 1u8) != 0u8
+                let hangup = (fl & 2u8) != 0u8
+                let fully = (fl & 4u8) != 0u8
+                for k in fs..fe {
+                    let ro = scratch.reply_off[k]
+                    let rl = scratch.reply_len[k]
+                    conn.tx.push_bytes(rview[ro..ro + rl])
+                }
+                if fully {
+                    if (alive || conn.closing) && conn.has_pending_tx() {
+                        if !conn.flush_tx() { alive = false }
+                    }
+                    if hangup && !conn.has_pending_tx() { alive = false }
+                    if conn.closing && !conn.has_pending_tx() { alive = false }
+                    if alive && conn.update_interest(mut mp) {
+                        put_client(mut clients, mut id_to_idx, move conn)
+                    } else {
+                        close_client_sharded(worker_id, move conn, mut mp, pubsub)
+                    }
+                } else {
+                    put_client(mut clients, mut id_to_idx, move conn)
+                }
+                ci = ci + 1u64
+            }
+        }
+
+        for ei in 0..events.len() {
+            if ev_done[ei] { continue }
+            let ev = events[ei]
+            let tok = ev.token.raw
+            if tok == WORKER_WAKE_TOKEN {
+                // 1. Drain newly accepted client FDs from the acceptor channel
+                while true {
+                    match fd_inbox.try_recv() {
+                        .Ok(cfd) => {
+                            let cid = next_id
+                            next_id = next_id + 1u64
+                            let ok_reg = try {
+                                std.sys.Poll.register_fd(
+                                    mut mp,
+                                    cfd.borrow(),
+                                    std.sys.Token { raw: cid },
+                                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                                )?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            if ok_reg {
+                                put_client(mut clients, mut id_to_idx, ClientConn.new(cid, move cfd, default_authed))
+                            } else {
+                                std.sys.Net.close_quiet(move cfd)
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                // 2. Drain cross-worker Pub/Sub deliveries
+                while true {
+                    match ps_inbox.try_recv() {
+                        .Ok(deliv) => {
+                            if take_client(mut clients, mut id_to_idx, deliv.client_id) is .Some(sub_conn) {
+                                let sc = move sub_conn
+                                sc.tx.push_bytes(deliv.frame)
+                                // A subscriber that stops reading is dropped rather than buffered without limit.
+                                let alive = sc.flush_tx() && !sc.over_high_water() && sc.update_interest(mut mp)
+                                if alive {
+                                    put_client(mut clients, mut id_to_idx, move sc)
+                                } else {
+                                    close_client_sharded(worker_id, move sc, mut mp, pubsub)
+                                }
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            } else if take_client(mut clients, mut id_to_idx, tok) is .Some(taken) {
+                let conn = move taken
+                let alive = !ev.error
+
+                if alive && ev.writable && conn.has_pending_tx() {
+                    if !conn.flush_tx() { alive = false }
+                }
+                if alive && !conn.over_high_water() && (ev.readable || conn.stalled) {
+                    // Adaptive socket drain (4 KiB initial chunk -> 1 MiB on bursts; skips redundant EAGAIN!)
+                    if ev.readable && !conn.stalled {
+                        if !drain_socket_adaptive(mut conn) { alive = false }
+                    }
+                    conn.stalled = false
+
+                    // TIER 1 EXPRESS PATH: single fast command executes inline with ZERO batch/frame overhead!
+                    let rx_len = conn.rx.len()
+                    let express_done = false
+                    if alive && !conn.closing && conn.authenticated && !conn.in_multi && rx_len > 0u64 && rx_len <= 256u64 {
+                        let rx_view = conn.rx.view_of()
+                        match redblood.resp.parse_fast_cmd(rx_view, mut tmp_spans) {
+                            .Fast { op, consumed, k_start, k_end, v_start, v_end } if consumed == rx_len => {
+                                run_express(store, shared_aof, has_aof, rx_view, op, k_start, k_end, v_start, v_end, tick_now_ms, mut conn.tx, mut aof_batch)
+                                conn.rx.clear()
+                                express_done = true
+                            },
+                            _ => (),
+                        }
+                    }
+
+                    // Pass 1 (Tier 3 Bulk / General): Zero-copy FastCmd parse ALL complete pipelined commands!
+                    if !express_done {
+                    batch_frames.clear()
+                    batch_spans.clear()
+                    let consumed_total: u64 = 0u64
+                    let rx_view = conn.rx.view_of()
+                    let pending_pongs: u64 = 0u64
+
+                    while !conn.closing && consumed_total < rx_len {
+                        if conn.over_high_water() {
+                            conn.stalled = true
+                            break
+                        }
+                        // Slow/stateful gate ONLY when unauthenticated or inside MULTI/EXEC
+                        if !conn.authenticated || conn.in_multi {
+                            if pending_pongs > 0u64 {
+                                write_pongs(pending_pongs, mut conn.tx)
+                                pending_pongs = 0u64
+                            }
+                            let resume = run_batch(store, shared_aof, has_aof, rx_view, mut batch_frames, mut batch_spans, tick_now_ms, mut conn.tx, mut aof_batch, mut scratch)
+                            if resume != ALL_DONE {
+                                consumed_total = resume
+                                conn.stalled = true
+                                break
+                            }
+                            let rem = rx_view[consumed_total..rx_len]
+                            match redblood.resp.parse_cmd_spans(rem, mut tmp_spans) {
+                                .CompleteResp { consumed } | .CompleteInline { consumed } => {
+                                    let frame_slice = rx_view[consumed_total..consumed_total + consumed]
+                                    consumed_total = consumed_total + consumed
+                                    if tmp_spans.len() > 0u64 {
+                                        let argv = spans_to_argv(frame_slice, tmp_spans)
+                                        dispatch_connection_cmd_sharded(
+                                            worker_id,
+                                            mut conn,
+                                            move argv,
+                                            store,
+                                            shared_aof,
+                                            pubsub,
+                                            ps_sinks,
+                                            ps_wakers,
+                                            shutdown,
+                                            acc_waker,
+                                            cfg,
+                                            has_aof,
+                                            mut clients,
+                                            mut id_to_idx,
+                                            mut mp,
+                                            mut aof_batch,
+                                            tick_now_ms,
+                                        )
+                                    }
+                                },
+                                .Incomplete => break,
+                                .Invalid { msg } => {
+                                    redblood.resp.write_error(msg, mut conn.tx)
+                                    conn.closing = true
+                                    break
+                                },
+                            }
+                            continue
+                        }
+
+                        // Ultra-fast NEON SIMD PING burst shortcut when no prior non-PING frames are queued!
+                        if batch_frames.is_empty() && consumed_total + 14u64 <= rx_len && rx_view[consumed_total] == 42u8 && rx_view[consumed_total + 1u64] == 49u8 {
+                            let np = redblood.resp.count_simd_pings(rx_view, consumed_total)
+                            if np > 0u64 {
+                                pending_pongs = pending_pongs + np
+                                consumed_total = consumed_total + np * 14u64
+                                continue
+                            }
+                        }
+                        // V6.4 Fused zero-alloc SoA parse + histogram + execute fast path (0 ParsedFrame allocs!)
+                        if !has_aof && batch_frames.is_empty() && pending_pongs == 0u64 && consumed_total + 512u64 <= rx_len && rx_view[consumed_total] == 42u8 {
+                            let soa_used: u64 = 0u64
+                            store.with_own_gate() { soa_used = store.try_exec_fast_soa_batch(rx_view, consumed_total, tick_now_ms, mut conn.tx, mut scratch) }
+                            if soa_used > 0u64 {
+                                consumed_total = consumed_total + soa_used
+                                continue
+                            }
+                        }
+                        // Zero-`sret` vectorized batch scanner for contiguous GET/SET runs!
+                        if pending_pongs == 0u64 && consumed_total + 16u64 <= rx_len && rx_view[consumed_total] == 42u8 {
+                            let next_pos = redblood.shard.scan_fast_get_set_run(rx_view, consumed_total, store.seed, mut batch_frames)
+                            if next_pos > consumed_total {
+                                consumed_total = next_pos
+                                continue
+                            }
+                        }
+                        let rem = rx_view[consumed_total..rx_len]
+                        match redblood.resp.parse_fast_cmd(rem, mut tmp_spans) {
+                            .Fast { op, consumed, k_start, k_end, v_start, v_end } => {
+                                let frame_start = consumed_total
+                                let frame_end = consumed_total + consumed
+                                consumed_total = frame_end
+                                if op == redblood.resp.OP_PING {
+                                    if batch_frames.is_empty() {
+                                        pending_pongs = pending_pongs + 1u64
+                                    } else {
+                                        batch_frames.push(redblood.shard.ParsedFrame {
+                                            key_hash: 0u64,
+                                            frame_start: frame_start.to_u32(),
+                                            frame_end: frame_end.to_u32(),
+                                            k_start: 0u32,
+                                            k_end: 0u32,
+                                            v_start: 0u32,
+                                            v_end: 0u32,
+                                            span_start: 0u32,
+                                            span_len: 0u32,
+                                            op: redblood.resp.OP_PING,
+                                            shard_id: redblood.shard.SHARD_LOCKFREE.to_u8(),
+                                            is_resp: true,
+                                        })
+                                    }
+                                } else {
+                                    if pending_pongs > 0u64 {
+                                        write_pongs(pending_pongs, mut conn.tx)
+                                        pending_pongs = 0u64
+                                    }
+                                    let abs_ks = frame_start + k_start
+                                    let abs_ke = frame_start + k_end
+                                    let kh = redblood.compact.hash_key_seeded(rx_view[abs_ks..abs_ke], store.seed)
+                                    let sid = redblood.shard.shard_for_hash(kh)
+                                    batch_frames.push(redblood.shard.ParsedFrame {
+                                        key_hash: kh,
+                                        frame_start: frame_start.to_u32(),
+                                        frame_end: frame_end.to_u32(),
+                                        k_start: abs_ks.to_u32(),
+                                        k_end: abs_ke.to_u32(),
+                                        v_start: (frame_start + v_start).to_u32(),
+                                        v_end: (frame_start + v_end).to_u32(),
+                                        span_start: 0u32,
+                                        span_len: 0u32,
+                                        op,
+                                        shard_id: sid.to_u8(),
+                                        is_resp: true,
+                                    })
+                                }
+                            },
+                            .GenericResp { consumed } => {
+                                if pending_pongs > 0u64 {
+                                    write_pongs(pending_pongs, mut conn.tx)
+                                    pending_pongs = 0u64
+                                }
+                                let frame_start = consumed_total
+                                let frame_end = consumed_total + consumed
+                                consumed_total = frame_end
+                                if tmp_spans.len() > 0u64 {
+                                    let frame_slice = rx_view[frame_start..frame_end]
+                                    let cmd0 = frame_slice[tmp_spans[0].start..tmp_spans[0].end]
+                                    if is_connection_cmd(cmd0) {
+                                        let resume = run_batch(store, shared_aof, has_aof, rx_view, mut batch_frames, mut batch_spans, tick_now_ms, mut conn.tx, mut aof_batch, mut scratch)
+                                        if resume != ALL_DONE {
+                                            consumed_total = resume
+                                            conn.stalled = true
+                                            break
+                                        }
+                                        let argv = spans_to_argv(frame_slice, tmp_spans)
+                                        dispatch_connection_cmd_sharded(
+                                            worker_id,
+                                            mut conn,
+                                            move argv,
+                                            store,
+                                            shared_aof,
+                                            pubsub,
+                                            ps_sinks,
+                                            ps_wakers,
+                                            shutdown,
+                                            acc_waker,
+                                            cfg,
+                                            has_aof,
+                                            mut clients,
+                                            mut id_to_idx,
+                                            mut mp,
+                                            mut aof_batch,
+                                            tick_now_ms,
+                                        )
+                                    } else {
+                                        let sid = redblood.shard.classify_cmd(frame_slice, tmp_spans, store.seed)
+                                        let sp_start = batch_spans.len()
+                                        for sp in tmp_spans {
+                                            batch_spans.push(sp)
+                                        }
+                                        batch_frames.push(redblood.shard.ParsedFrame {
+                                            key_hash: 0u64,
+                                            frame_start: frame_start.to_u32(),
+                                            frame_end: frame_end.to_u32(),
+                                            k_start: 0u32,
+                                            k_end: 0u32,
+                                            v_start: 0u32,
+                                            v_end: 0u32,
+                                            span_start: sp_start.to_u32(),
+                                            span_len: tmp_spans.len().to_u32(),
+                                            op: redblood.resp.OP_GENERIC,
+                                            shard_id: sid.to_u8(),
+                                            is_resp: true,
+                                        })
+                                    }
+                                }
+                            },
+                            .GenericInline { consumed } => {
+                                if pending_pongs > 0u64 {
+                                    write_pongs(pending_pongs, mut conn.tx)
+                                    pending_pongs = 0u64
+                                }
+                                let frame_start = consumed_total
+                                let frame_end = consumed_total + consumed
+                                consumed_total = frame_end
+                                if tmp_spans.len() > 0u64 {
+                                    let frame_slice = rx_view[frame_start..frame_end]
+                                    let cmd0 = frame_slice[tmp_spans[0].start..tmp_spans[0].end]
+                                    if is_connection_cmd(cmd0) {
+                                        let resume = run_batch(store, shared_aof, has_aof, rx_view, mut batch_frames, mut batch_spans, tick_now_ms, mut conn.tx, mut aof_batch, mut scratch)
+                                        if resume != ALL_DONE {
+                                            consumed_total = resume
+                                            conn.stalled = true
+                                            break
+                                        }
+                                        let argv = spans_to_argv(frame_slice, tmp_spans)
+                                        dispatch_connection_cmd_sharded(
+                                            worker_id,
+                                            mut conn,
+                                            move argv,
+                                            store,
+                                            shared_aof,
+                                            pubsub,
+                                            ps_sinks,
+                                            ps_wakers,
+                                            shutdown,
+                                            acc_waker,
+                                            cfg,
+                                            has_aof,
+                                            mut clients,
+                                            mut id_to_idx,
+                                            mut mp,
+                                            mut aof_batch,
+                                            tick_now_ms,
+                                        )
+                                    } else {
+                                        let sid = redblood.shard.classify_cmd(frame_slice, tmp_spans, store.seed)
+                                        let sp_start = batch_spans.len()
+                                        for sp in tmp_spans {
+                                            batch_spans.push(sp)
+                                        }
+                                        batch_frames.push(redblood.shard.ParsedFrame {
+                                            key_hash: 0u64,
+                                            frame_start: frame_start.to_u32(),
+                                            frame_end: frame_end.to_u32(),
+                                            k_start: 0u32,
+                                            k_end: 0u32,
+                                            v_start: 0u32,
+                                            v_end: 0u32,
+                                            span_start: sp_start.to_u32(),
+                                            span_len: tmp_spans.len().to_u32(),
+                                            op: redblood.resp.OP_GENERIC,
+                                            shard_id: sid.to_u8(),
+                                            is_resp: false,
+                                        })
+                                    }
+                                }
+                            },
+                            .Incomplete => break,
+                            .Invalid { msg } => {
+                                redblood.resp.write_error(msg, mut conn.tx)
+                                conn.closing = true
+                                break
+                            },
+                        }
+                    }
+
+                    if pending_pongs > 0u64 {
+                        write_pongs(pending_pongs, mut conn.tx)
+                    }
+
+                    // Pass 2: Execute entire batch with RUN-LENGTH SHARD LOCK COALESCING!
+                    let resume = run_batch(store, shared_aof, has_aof, rx_view, mut batch_frames, mut batch_spans, tick_now_ms, mut conn.tx, mut aof_batch, mut scratch)
+                    if resume != ALL_DONE {
+                        consumed_total = resume
+                        conn.stalled = true
+                    }
+                    if consumed_total > 0u64 {
+                        conn.rx.consume(consumed_total)
+                    }
+                    } // end !express_done
+                }
+
+                if (alive || conn.closing) && conn.has_pending_tx() {
+                    if !conn.flush_tx() {
+                        alive = false
+                    }
+                }
+                if ev.hangup && !conn.has_pending_tx() { alive = false }
+                if conn.closing && !conn.has_pending_tx() { alive = false }
+
+                if alive && conn.update_interest(mut mp) {
+                    put_client(mut clients, mut id_to_idx, move conn)
+                } else {
+                    close_client_sharded(worker_id, move conn, mut mp, pubsub)
+                }
+            }
+        }
+
+        // Throttled 10Hz cron: each worker sweeps its stripe of the 64 shards
+        if tick_now_ms >= last_cron_ms + 100u64 {
+            last_cron_ms = tick_now_ms
+            store.with_own_gate() { store.expire_worker_shards(worker_id, num_workers, tick_now_ms) }
+            if has_aof && worker_id == 0u64 {
+                sync_shared_aof(shared_aof, tick_now_ms)
+            }
+        }
+    }
+}
+
+fn log_out(msg: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn save_final_rdb_sharded(rdb: str, store: redblood.shard.ShardedStore) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = try {
+        let n = redblood.snapshot.save_sharded(rdb, store)?
+        log_out("redblood: saved RDB snapshot to ${rdb} (${n} bytes, CRC32C)\n")
+        true
+    } catch {
+        std.sys.IoError { path: ep, .. } => {
+            std.sys.Stdio.eprintln("redblood: failed saving final RDB snapshot to $ep")
+            false
+        }
+    }
+}
+
+fn open_sig_watcher() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    let sigs = Vec.with_capacity<std.sys.Signal>(2u64)
+    sigs.push(std.sys.Signal.Int)
+    sigs.push(std.sys.Signal.Term)
+    std.sys.Signals.open(sigs)?
+}
+
+fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn destroy_worker_pending(move wp: WorkerPending) needs { std.sys.Poll, std.sys.Net } {
+    let WorkerPending { poller, fd_inbox, ps_inbox, .. } = move wp
+    let mp = move poller
+    close_poller_quiet(mut mp)
+    std.sync.Channel.close_drain(move fd_inbox) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move ps_inbox) { move _ => () }
+}
+
+fn close_sig_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn run_sharded_server(
+    cfg: Config,
+    sig_w: std.sys.SignalWatcher,
+    store: redblood.shard.ShardedStore,
+    shared_aof: std.sync.Shared<std.sync.Mutex<Option<redblood.aof.AofWriter>>>,
+    pubsub: std.sync.Shared<std.sync.Mutex<PubSubState>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let (listener, actual_port) = bind_listener(cfg.host, cfg.port)?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let unix_listener: Option<std.os.Fd> = match cfg.unix_path {
+        .Some(upath) => Option.Some(bind_unix_listener(upath)?),
+        .None => Option.None,
+    }
+    defer {
+        if move unix_listener is .Some(ufd) {
+            std.sys.Net.close_quiet(move ufd)
+        }
+        if cfg.unix_path is .Some(upath) {
+            let _ = try { std.sys.Fs.remove(upath)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    let acc_poller = std.sys.Poll.open()?
+    defer close_poller_quiet(mut acc_poller)
+    std.sys.Poll.register_fd(
+        mut acc_poller,
+        listener.borrow(),
+        std.sys.Token { raw: LISTENER_TOKEN },
+        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+    )?
+    if unix_listener is .Some(ufd) {
+        std.sys.Poll.register_fd(
+            mut acc_poller,
+            ufd.borrow(),
+            std.sys.Token { raw: UNIX_LISTENER_TOKEN },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+    }
+    if std.sys.Signals.poll_fd(sig_w) is .Some(sfd) {
+        std.sys.Poll.register_fd(
+            mut acc_poller,
+            sfd,
+            std.sys.Token { raw: SIGNAL_TOKEN },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+    }
+    let acc_waker = acc_poller.waker(std.sys.Token { raw: ACC_WAKE_TOKEN })?
+    defer acc_waker.release()
+
+    let num_workers = cfg.workers
+    let fd_sinks = Vec.new_linear<std.sync.Sink<std.os.Fd>>()
+    let ps_sinks = Vec.new_linear<std.sync.Sink<PubSubDelivery>>()
+    let wakers = Vec.new_linear<std.sys.Waker>()
+    let pending = Vec.new_linear<WorkerPending>()
+    let init_ch = std.sync.Channel.unbounded<WorkerInit>()
+    defer {
+        for sk in move fd_sinks { std.sync.Sink.release(move sk) }
+        for sk in move ps_sinks { std.sync.Sink.release(move sk) }
+        for wk in move wakers { wk.release() }
+        for wp in move pending { destroy_worker_pending(move wp) }
+        let rem_init = std.sync.Channel.into_vec(move init_ch)
+        for wi in move rem_init { destroy_worker_init(move wi) }
+    }
+
+    for wid in 0..num_workers {
+        let wp = std.sys.Poll.open()?
+        let wk = wp.waker(std.sys.Token { raw: WORKER_WAKE_TOKEN })?
+        let fd_ch = std.sync.Channel.unbounded<std.os.Fd>()
+        let fd_sk = fd_ch.sink()
+        let ps_ch = std.sync.Channel.unbounded<PubSubDelivery>()
+        let ps_sk = ps_ch.sink()
+        fd_sinks.push_linear(move fd_sk)
+        ps_sinks.push_linear(move ps_sk)
+        wakers.push_linear(move wk)
+        pending.push_linear(WorkerPending {
+            worker_id: wid,
+            poller: move wp,
+            fd_inbox: move fd_ch,
+            ps_inbox: move ps_ch,
+        })
+    }
+
+    let ps_sink_view = ps_sinks.view_linear()
+    let wake_view_init = wakers.view_linear()
+    let pending_move = std.mem.replace(mut pending, Vec.new_linear<WorkerPending>())
+    for wp in move pending_move {
+        let WorkerPending { worker_id, poller, fd_inbox, ps_inbox } = move wp
+        let my_ps_sinks = Vec.new_linear<std.sync.Sink<PubSubDelivery>>()
+        let my_ps_wakers = Vec.new_linear<std.sys.Waker>()
+        for i in 0..ps_sink_view.len() {
+            my_ps_sinks.push_linear(ps_sink_view[i].share())
+            my_ps_wakers.push_linear(wake_view_init[i].share())
+        }
+        let wi = WorkerInit {
+            worker_id,
+            poller: move poller,
+            fd_inbox: move fd_inbox,
+            ps_inbox: move ps_inbox,
+            ps_sinks: move my_ps_sinks,
+            ps_wakers: move my_ps_wakers,
+            store: store.share(worker_id),
+            shared_aof: shared_aof.share(),
+            pubsub: pubsub.share(),
+            shutdown: shutdown.share(),
+            acc_waker: acc_waker.share(),
+        }
+        match init_ch.send(move wi) {
+            .Ok(_) => (),
+            .Err(e) => match move e {
+                .Full { item } | .Closed { item } => destroy_worker_init(move item),
+            },
+        }
+    }
+
+    log_out("redblood v0.1.0 listening on ${cfg.host}:${actual_port} (sharded-64, ${num_workers} workers)\n")
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        defer {
+            for t in move tasks {
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        for _ in 0..num_workers {
+            let t = fork {
+                let got = try {
+                    Option.Some(init_ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed => Option.None<WorkerInit>
+                }
+                if move got is .Some(wi) {
+                    sharded_worker_loop(move wi, num_workers, cfg)
+                }
+            }
+            tasks.push_linear(move t)
+        }
+
+        let live_workers = fd_sinks.len_linear()
+        let rr: u64 = 0u64
+        let sink_view = fd_sinks.view_linear()
+        let wake_view = wakers.view_linear()
+        let acc_events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+
+        while live_workers > 0u64 && load_shutdown(shutdown) == SHUTDOWN_NONE {
+            acc_events.clear()
+            let _ = try {
+                std.sys.Poll.wait(mut acc_poller, mut acc_events, Option.Some(100000000u64))?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            for ev in acc_events {
+                let tok = ev.token.raw
+                if tok == SIGNAL_TOKEN {
+                    while true {
+                        let sig = try { std.sys.Signals.try_recv(sig_w)? } catch { std.sys.IoError { .. } => Option.None<std.sys.Signal> }
+                        if sig.is_none() { break }
+                        store_shutdown(shutdown, SHUTDOWN_SAVE)
+                    }
+                } else if tok == UNIX_LISTENER_TOKEN {
+                    if unix_listener is .Some(ufd) {
+                        while true {
+                            let accepted = try {
+                                Option.Some(std.sys.Unix.accept(ufd)?)
+                            } catch {
+                                std.sys.IoError { .. } => Option.None<std.os.Fd>
+                            }
+                            match move accepted {
+                                .None => break,
+                                .Some(cfd) => {
+                                    let ok_nb = try {
+                                        std.sys.Net.set_nonblocking(cfd, true)?
+                                        true
+                                    } catch {
+                                        std.sys.IoError { .. } => false
+                                    }
+                                    if ok_nb {
+                                        let target = rr % live_workers
+                                        rr = rr + 1u64
+                                        match sink_view[target].try_send(move cfd) {
+                                            .Ok(_) => wake_view[target].wake(),
+                                            .Err(e) => match move e {
+                                                .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item),
+                                            },
+                                        }
+                                    } else {
+                                        std.sys.Net.close_quiet(move cfd)
+                                    }
+                                },
+                            }
+                        }
+                    }
+                } else if tok == LISTENER_TOKEN {
+                    while true {
+                        let accepted = try {
+                            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+                        } catch {
+                            std.sys.IoError { .. } => Option.None<std.os.Fd>
+                        }
+                        match move accepted {
+                            .None => break,
+                            .Some(cfd) => {
+                                let ok_nb = try {
+                                    std.sys.Net.set_nonblocking(cfd, true)?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false
+                                }
+                                if ok_nb {
+                                    let target = rr % live_workers
+                                    rr = rr + 1u64
+                                    match sink_view[target].try_send(move cfd) {
+                                        .Ok(_) => wake_view[target].wake(),
+                                        .Err(e) => match move e {
+                                            .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item),
+                                        },
+                                    }
+                                } else {
+                                    std.sys.Net.close_quiet(move cfd)
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        }
+
+        // Wake every worker so all poll loops exit cleanly before scope joins!
+        for i in 0..wake_view.len() {
+            wake_view[i].wake()
+        }
+    }
+}
+
+fn serve_sharded(cfg: Config) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, redblood.snapshot.SnapshotError } {
+    // Open signal watcher BEFORE spawning worker threads (per std.sys.Signals Linux/macOS contract)
+    let sig_w = open_sig_watcher()?
+    defer close_sig_quiet(move sig_w)
+
+    // A secret per process keeps clients from choosing keys that all land in one segment.
+    let seed = try {
+        redblood.compact.HashSeed.random()?
+    } catch {
+        std.os.Errno { code, .. } => {
+            log_out("redblood: the system has no random bytes to key the hash table with\n")
+            fail std.sys.IoError { kind: .Other { code }, path: "getentropy" }
+        },
+    }
+    let store = redblood.shard.ShardedStore.with_seed(seed, cfg.max_memory, cfg.eviction_policy, cfg.workers)
+    defer store.release()
+
+    // The log is a complete history, and the snapshot already contains its effects: loading both
+    // would apply INCR, APPEND and RPUSH twice. So a non-empty log wins, as in Redis.
+    let from_log = if cfg.aof_path is .Some(path) { redblood.aof.has_log(path)? } else { false }
+    let snapshot_keys: u64 = 0u64
+    if !from_log {
+        if cfg.rdb_path is .Some(rdb) {
+            let rstats = redblood.snapshot.load_sharded(rdb, store)?
+            snapshot_keys = rstats.keys_loaded
+            if snapshot_keys > 0u64 {
+                log_out("redblood: loaded ${snapshot_keys} keys from snapshot (${rstats.bytes_read} bytes, CRC32C ok)\n")
+            }
+        }
+    }
+
+    let init_aof: Option<redblood.aof.AofWriter> = if cfg.aof_path is .Some(path) {
+        if from_log {
+            let stats = store.replay_aof(path)?
+            log_out("redblood: replayed ${stats.commands} commands from the append-only log\n")
+            if stats.corrupt {
+                log_out("redblood: $path is damaged at byte ${stats.valid_bytes}; refusing to start. Repair or move the file, then retry\n")
+                fail redblood.snapshot.SnapshotError.CorruptedChecksum
+            }
+            if stats.truncated_tail_bytes > 0u64 {
+                log_out("redblood: the log ends in a half-written record; moved ${stats.truncated_tail_bytes} bytes to $path.torn\n")
+                redblood.aof.drop_torn_tail(path, stats)?
+            }
+        } else if snapshot_keys > 0u64 {
+            // Start the log from the snapshot's contents, so the log alone is enough next time.
+            let _ = store.rewrite_aof(path)?
+        }
+        Option.Some(redblood.aof.AofWriter.open(path, cfg.fsync)?)
+    } else {
+        Option.None
+    }
+    let shared_aof = std.sync.Shared.new_mutex(move init_aof)
+    let pubsub = std.sync.Shared.new_mutex(PubSubState { channels: Map.new<Vec<u8>, Set<u64>>() })
+    let shutdown = std.sync.Shared.new_atomic<u64>(SHUTDOWN_NONE)
+    defer {
+        std.sync.Shared.release_mutex_with(move shared_aof) { move opt_w =>
+            if move opt_w is .Some(w) { w.close() }
+        }
+        std.sync.Shared.release_mutex(move pubsub)
+        std.sync.Shared.release_atomic(move shutdown)
+    }
+
+    run_sharded_server(cfg, sig_w, store, shared_aof, pubsub, shutdown)?
+
+    // All workers have cleanly joined: flush AOF and persist final RDB snapshot!
+    close_shared_aof(shared_aof)
+    let final_mode = load_shutdown(shutdown)
+    if final_mode != SHUTDOWN_NOSAVE {
+        if cfg.rdb_path is .Some(rdb) {
+            save_final_rdb_sharded(rdb, store)
+        }
+    }
+    log_out("redblood: shutdown complete\n")
+}
+

@@ -1,0 +1,356 @@
+namespace redblood.snapshot
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SnapshotError {
+    BadMagic,
+    UnsupportedVersion,
+    Truncated,
+    CorruptedChecksum,
+}
+
+@derive(Copy)
+pub struct LoadStats {
+    pub keys_loaded: u64,
+    pub bytes_read: u64,
+}
+
+const TAG_STR: u8 = 1u8
+const TAG_LIST: u8 = 2u8
+const TAG_HASH: u8 = 3u8
+const TAG_SET: u8 = 4u8
+const TAG_ZSET: u8 = 5u8
+const TAG_EOF: u8 = 255u8
+
+fn push_blob(bs: [u8], mut out: std.bytes.Bytes) {
+    out.push_u32_le(bs.len().to_u32())
+    out.push_bytes(bs)
+}
+
+fn push_expiry(exp: Option<u64>, now: u64, mut out: std.bytes.Bytes) {
+    match exp {
+        .Some(ts) => {
+            if ts > now {
+                out.push_byte(1u8)
+                out.push_u64_le(ts - now)
+            } else {
+                out.push_byte(0u8)
+            }
+        },
+        .None => out.push_byte(0u8),
+    }
+}
+
+fn push_compact_key(k: redblood.compact.CompactKey, mut out: std.bytes.Bytes) {
+    match k {
+        .Inline { w0, w1, len } => {
+            out.push_u32_le(len.to_u32())
+            redblood.compact.push_u64_pair(w0, w1, len, mut out)
+        },
+        .Heap(bv) => push_blob(bv.view().view_of(), mut out),
+    }
+}
+
+/// Serialize all live entries of a single `Store` (both `kv` and `entries`) into `out`.
+pub fn encode_store_records(s: redblood.store.Store, now: u64, mut out: std.bytes.Bytes) {
+    // 1. Primary SegmentedBucket14 string/int keys
+    let handles = Vec.with_capacity<u64>(s.kv.len)
+    s.kv.push_all_handles(mut handles)
+    for idx in handles {
+        let kb = s.kv.slot_key_to_vec(idx)
+        let exp = if s.kv.slot_has_expiry(idx) {
+            s.find_expiry_ms(kb)
+        } else {
+            Option.None<u64>
+        }
+        let expired = match exp {
+            .Some(ts) => now >= ts,
+            .None => false,
+        }
+        if !expired {
+            let vb = s.kv.slot_val_to_vec(idx)
+            out.push_byte(TAG_STR)
+            push_blob(kb, mut out)
+            push_expiry(exp, now, mut out)
+            push_blob(vb, mut out)
+        }
+    }
+    // 2. Complex collection keys
+    s.entries.for_each { key, entry =>
+        let exp = if redblood.compact.meta_has_expiry(entry.meta) {
+            s.get_expiry_for_key(key)
+        } else {
+            Option.None<u64>
+        }
+        let expired = match exp {
+            .Some(ts) => now >= ts,
+            .None => false,
+        }
+        if !expired {
+            match entry.value {
+                .InlineStr { w0, w1, len } => {
+                    out.push_byte(TAG_STR)
+                    push_compact_key(key, mut out)
+                    push_expiry(exp, now, mut out)
+                    out.push_u32_le(len.to_u32())
+                    redblood.compact.push_u64_pair(w0, w1, len, mut out)
+                },
+                .Int(n) => {
+                    let bs = Vec.with_capacity<u8>(24u64)
+                    bs.push_i64(n)
+                    out.push_byte(TAG_STR)
+                    push_compact_key(key, mut out)
+                    push_expiry(exp, now, mut out)
+                    push_blob(bs, mut out)
+                },
+                .Str(b) => {
+                    out.push_byte(TAG_STR)
+                    push_compact_key(key, mut out)
+                    push_expiry(exp, now, mut out)
+                    push_blob(b.view().view_of(), mut out)
+                },
+                .List(bdq) => {
+                    let dq = bdq.view()
+                    if !dq.is_empty() {
+                        out.push_byte(TAG_LIST)
+                        push_compact_key(key, mut out)
+                        push_expiry(exp, now, mut out)
+                        out.push_u32_le(dq.len().to_u32())
+                        for i in 0..dq.len() {
+                            if dq.get(i) is .Some(v) {
+                                push_blob(v.view_of(), mut out)
+                            }
+                        }
+                    }
+                },
+                .Hash(bh) => {
+                    let h = bh.view()
+                    if !h.is_empty() {
+                        out.push_byte(TAG_HASH)
+                        push_compact_key(key, mut out)
+                        push_expiry(exp, now, mut out)
+                        out.push_u32_le(h.len().to_u32())
+                        h.for_each { f, v =>
+                            push_blob(f, mut out)
+                            push_blob(v, mut out)
+                        }
+                    }
+                },
+                .Set(bst) => {
+                    let st = bst.view()
+                    if !st.is_empty() {
+                        out.push_byte(TAG_SET)
+                        push_compact_key(key, mut out)
+                        push_expiry(exp, now, mut out)
+                        out.push_u32_le(st.len().to_u32())
+                        for item in st.items_view() {
+                            push_blob(item, mut out)
+                        }
+                    }
+                },
+                .ZSet(bz) => {
+                    let z = bz.view()
+                    if !z.scores.is_empty() {
+                        out.push_byte(TAG_ZSET)
+                        push_compact_key(key, mut out)
+                        push_expiry(exp, now, mut out)
+                        out.push_u32_le(z.scores.len().to_u32())
+                        z.scores.for_each { m, sc =>
+                            push_blob(m, mut out)
+                            let score_txt = ""
+                            std.text.push_f64_shortest(mut score_txt, sc)
+                            push_blob(std.bytes.of_str(score_txt), mut out)
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+pub fn begin_snapshot(mut out: std.bytes.Bytes) {
+    out.push_str("RDBL")
+    out.push_u32_le(1u32)
+}
+
+pub fn finish_snapshot(mut out: std.bytes.Bytes) {
+    out.push_byte(TAG_EOF)
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+}
+
+/// Atomically save a single `Store` into a CRC32C-verified binary snapshot file.
+pub fn save_store(path: str, s: redblood.store.Store) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = redblood.store.now_ms()
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    begin_snapshot(mut out)
+    encode_store_records(s, now, mut out)
+    finish_snapshot(mut out)
+    let written = out.len()
+    std.sys.Fs.write_atomic(path, out.view_of())?
+    written
+}
+
+/// Atomically save a 64-shard `ShardedStore` into a CRC32C-verified binary snapshot file.
+pub fn save_sharded(path: str, s: redblood.shard.ShardedStore) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = redblood.store.now_ms()
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    begin_snapshot(mut out)
+    let sh_view = s.shards.view_linear()
+    for sid in 0..redblood.shard.NUM_SHARDS {
+        std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+            encode_store_records(st, now, mut out)
+        }
+    }
+    finish_snapshot(mut out)
+    let written = out.len()
+    std.sys.Fs.write_atomic(path, out.view_of())?
+    written
+}
+
+fn read_blob(mut r: std.bytes.Reader) -> Vec<u8> fails { SnapshotError } {
+    let .Some(len) = r.u32_le() else { fail SnapshotError.Truncated }
+    let .Some(sl) = r.take(len.to_u64()) else { fail SnapshotError.Truncated }
+    sl.to_vec()
+}
+
+fn read_expiry(mut r: std.bytes.Reader, now: u64) -> Option<u64> fails { SnapshotError } {
+    let .Some(has) = r.u8() else { fail SnapshotError.Truncated }
+    if has == 0u8 {
+        return Option.None
+    }
+    let .Some(rem_ms) = r.u64_le() else { fail SnapshotError.Truncated }
+    Option.Some(now + rem_ms)
+}
+
+fn validate_and_slice_body(raw: [u8]) -> [u8] fails { SnapshotError } {
+    if raw.len() < 13u64 {
+        fail SnapshotError.Truncated
+    }
+    if raw[0] != 82u8 || raw[1] != 68u8 || raw[2] != 66u8 || raw[3] != 76u8 {
+        fail SnapshotError.BadMagic
+    }
+    let body_len = raw.len() - 4u64
+    let body = raw[0..body_len]
+    let expected_crc = std.hash.crc32c(body)
+    let tail_r = std.bytes.Reader.new(raw[body_len..raw.len()])
+    let .Some(stored_crc) = tail_r.u32_le() else { fail SnapshotError.Truncated }
+    if expected_crc != stored_crc {
+        fail SnapshotError.CorruptedChecksum
+    }
+    let hdr_r = std.bytes.Reader.new(body)
+    let _ = hdr_r.skip(4u64)
+    let .Some(ver) = hdr_r.u32_le() else { fail SnapshotError.Truncated }
+    if ver != 1u32 {
+        fail SnapshotError.UnsupportedVersion
+    }
+    body[8..body_len]
+}
+
+fn read_next_entry(mut r: std.bytes.Reader, now: u64) -> Option<(Vec<u8>, redblood.store.EntryValue, Option<u64>)> fails { SnapshotError } {
+    let .Some(tag) = r.u8() else { fail SnapshotError.Truncated }
+    if tag == TAG_EOF {
+        return Option.None
+    }
+    let key = read_blob(mut r)?
+    let exp = read_expiry(mut r, now)?
+    if tag == TAG_STR {
+        let val = read_blob(mut r)?
+        return Option.Some((move key, redblood.store.make_str_value_owned(move val), exp))
+    }
+    if tag == TAG_LIST {
+        let .Some(cnt) = r.u32_le() else { fail SnapshotError.Truncated }
+        let dq = std.VecDeque.with_capacity<Vec<u8>>(cnt.to_u64())
+        for _ in 0..cnt.to_u64() {
+            dq.push_back(read_blob(mut r)?)
+        }
+        return Option.Some((move key, redblood.store.EntryValue.List(Box.new(move dq)), exp))
+    }
+    if tag == TAG_HASH {
+        let .Some(cnt) = r.u32_le() else { fail SnapshotError.Truncated }
+        let hm = Map.with_capacity<Vec<u8>, Vec<u8>>(cnt.to_u64())
+        for _ in 0..cnt.to_u64() {
+            let f = read_blob(mut r)?
+            let v = read_blob(mut r)?
+            hm.insert(move f, move v)
+        }
+        return Option.Some((move key, redblood.store.EntryValue.Hash(Box.new(move hm)), exp))
+    }
+    if tag == TAG_SET {
+        let .Some(cnt) = r.u32_le() else { fail SnapshotError.Truncated }
+        let st = Set.with_capacity<Vec<u8>>(cnt.to_u64())
+        for _ in 0..cnt.to_u64() {
+            let _ = st.insert(read_blob(mut r)?)
+        }
+        return Option.Some((move key, redblood.store.EntryValue.Set(Box.new(move st)), exp))
+    }
+    if tag == TAG_ZSET {
+        let .Some(cnt) = r.u32_le() else { fail SnapshotError.Truncated }
+        let z = redblood.store.ZSetData {
+            scores: Map.with_capacity<Vec<u8>, f64>(cnt.to_u64()),
+            sorted: Vec.new<redblood.store.ZItem>(),
+            dirty: true,
+        }
+        for _ in 0..cnt.to_u64() {
+            let m = read_blob(mut r)?
+            let sb = read_blob(mut r)?
+            let sc = try {
+                std.num.parse_f64_bytes(sb)?
+            } catch {
+                std.Malformed { .. } => fail SnapshotError.Truncated
+            }
+            z.scores.insert(move m, sc)
+        }
+        return Option.Some((move key, redblood.store.EntryValue.ZSet(Box.new(move z)), exp))
+    }
+    fail SnapshotError.Truncated
+}
+
+/// Load a CRC32C-verified snapshot into a single `Store`. Returns 0 keys if the file does not exist.
+pub fn load_store(path: str, mut s: redblood.store.Store) -> LoadStats needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, SnapshotError } {
+    if !std.sys.Fs.exists(path)? {
+        return LoadStats { keys_loaded: 0u64, bytes_read: 0u64 }
+    }
+    let data = std.sys.Fs.read(path)?
+    let raw = data.view_of()
+    let records = validate_and_slice_body(raw)?
+    let r = std.bytes.Reader.new(records)
+    let now = redblood.store.now_ms()
+    let loaded: u64 = 0u64
+    while true {
+        match read_next_entry(mut r, now)? {
+            .None => break,
+            .Some((key, val, exp)) => {
+                s.put_entry_pub(move key, move val, exp, now)
+                loaded = loaded + 1u64
+            },
+        }
+    }
+    LoadStats { keys_loaded: loaded, bytes_read: raw.len() }
+}
+
+/// Load a CRC32C-verified snapshot into a 64-shard `ShardedStore`.
+pub fn load_sharded(path: str, s: redblood.shard.ShardedStore) -> LoadStats needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, SnapshotError } {
+    if !std.sys.Fs.exists(path)? {
+        return LoadStats { keys_loaded: 0u64, bytes_read: 0u64 }
+    }
+    let data = std.sys.Fs.read(path)?
+    let raw = data.view_of()
+    let records = validate_and_slice_body(raw)?
+    let r = std.bytes.Reader.new(records)
+    let now = redblood.store.now_ms()
+    let loaded: u64 = 0u64
+    let sh_view = s.shards.view_linear()
+    while true {
+        match read_next_entry(mut r, now)? {
+            .None => break,
+            .Some((key, val, exp)) => {
+                let sid = redblood.shard.shard_for_key(key, s.seed)
+                std.sync.Shared.with_mutex(sh_view[sid]) { mut st =>
+                    st.put_entry_pub(key.clone(), move val, exp, now)
+                }
+                loaded = loaded + 1u64
+            },
+        }
+    }
+    LoadStats { keys_loaded: loaded, bytes_read: raw.len() }
+}

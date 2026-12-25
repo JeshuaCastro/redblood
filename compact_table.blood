@@ -1,0 +1,2580 @@
+namespace redblood.compact_table
+
+const CTRL_EMPTY: u8 = 128u8   // 0x80 (MSB=1)
+const CTRL_DELETED: u8 = 254u8 // 0xFE (MSB=1)
+const GROUP_WIDTH: u64 = 16u64
+
+pub const KIND_ARENA_STR: u64 = 0u64
+pub const KIND_ARENA_INT: u64 = 1u64
+pub const KIND_COMPLEX: u64 = 2u64
+
+const MASK_28: u64 = 268435455u64     // (1 << 28) - 1 (~8.5 years in seconds!)
+const MASK_32: u64 = 4294967295u64    // (1 << 32) - 1
+const EXPIRY_FLAG: u64 = 1152921504606846976u64 // 1 << 60
+
+@inline
+@overflow(wrap)
+pub fn h2_tag(hash: u64) -> u8 {
+    // Top 7 bits, MSB strictly 0 (0x00..0x7F) so occupied never collides with EMPTY/DELETED
+    ((hash >> 57u64) & 127u64).to_u8()
+}
+
+@inline
+@overflow(wrap)
+pub fn pack_slot(arena_off: u32, kind: u64, has_expiry: bool, now_sec: u64) -> u64 {
+    let off = arena_off.to_u64()
+    let lru = (now_sec & MASK_28) << 32u64
+    let exp = if has_expiry { EXPIRY_FLAG } else { 0u64 }
+    let k = (kind & 7u64) << 61u64
+    k | exp | lru | off
+}
+
+@inline
+pub fn slot_off(slot: u64) -> u64 {
+    slot & MASK_32
+}
+
+@inline
+pub fn slot_kind(slot: u64) -> u64 {
+    (slot >> 61u64) & 7u64
+}
+
+@inline
+pub fn slot_has_expiry(slot: u64) -> bool {
+    (slot & EXPIRY_FLAG) != 0u64
+}
+
+@inline
+@overflow(wrap)
+pub fn slot_set_expiry(slot: u64, has_expiry: bool) -> u64 {
+    if has_expiry { slot | EXPIRY_FLAG } else { slot & (EXPIRY_FLAG ^ 18446744073709551615u64) }
+}
+
+@inline
+@overflow(wrap)
+pub fn slot_with_lru(slot: u64, now_sec: u64) -> u64 {
+    let keep = slot & ((MASK_28 << 32u64) ^ 18446744073709551615u64)
+    keep | ((now_sec & MASK_28) << 32u64)
+}
+
+@inline
+@overflow(wrap)
+pub fn slot_idle_sec(slot: u64, now_sec: u64) -> u64 {
+    let now_28 = now_sec & MASK_28
+    let ts_28 = (slot >> 32u64) & MASK_28
+    (now_28.wrapping_sub(ts_28)) & MASK_28
+}
+
+// ============================================================================
+// COMPACT ARENA RECORD ENCODING
+// Short records (klen < 128 && vlen < 128): 2-byte header `[klen:u8][vlen:u8][key][val]`
+// Long records: 9-byte header `[0x80][klen:u32 LE][vlen:u32 LE][key][val]`
+// ============================================================================
+
+@inline
+fn push_u32_le_vec(mut v: Vec<u8>, x: u32) {
+    v.push((x & 255u32).to_u8())
+    v.push(((x >> 8u32) & 255u32).to_u8())
+    v.push(((x >> 16u32) & 255u32).to_u8())
+    v.push(((x >> 24u32) & 255u32).to_u8())
+}
+
+@inline
+@overflow(wrap)
+fn read_u32_le_slice(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+}
+
+@derive(Copy)
+pub struct ArenaRecord {
+    pub hdr_len: u64,
+    pub klen: u64,
+    pub vlen: u64,
+    pub key_off: u64,
+    pub val_off: u64,
+    pub total_len: u64,
+}
+
+@cold
+@overflow(wrap)
+fn decode_record_long(arena: [u8], off: u64) -> ArenaRecord {
+    let klen = std.bytes.load_u32_le(arena, off + 1u64).to_u64()
+    let vlen = std.bytes.load_u32_le(arena, off + 5u64).to_u64()
+    let key_off = off + 9u64
+    let val_off = key_off + klen
+    ArenaRecord {
+        hdr_len: 9u64,
+        klen,
+        vlen,
+        key_off,
+        val_off,
+        total_len: 9u64 + klen + vlen,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn decode_record(arena: [u8], off: u64) -> ArenaRecord {
+    let b0 = arena[off]
+    if b0 < 128u8 {
+        let klen = b0.to_u64()
+        let vlen = arena[off + 1u64].to_u64()
+        let key_off = off + 2u64
+        let val_off = key_off + klen
+        ArenaRecord {
+            hdr_len: 2u64,
+            klen,
+            vlen,
+            key_off,
+            val_off,
+            total_len: 2u64 + klen + vlen,
+        }
+    } else {
+        decode_record_long(arena, off)
+    }
+}
+
+@cold
+fn eq_long_arena(arena_v: [u8], off: u64, key: [u8]) -> bool {
+    arena_v[off..off + key.len()].eq(key)
+}
+
+/// Zero-call inline word-level key comparison for <= 16B keys (overlapping 2x u64 / 2x u32 loads!).
+/// Eliminates out-of-line `std.bytes.eq` calls and NEON register spills inside SIMD probe loops!
+@inline(always)
+@overflow(wrap)
+pub fn fast_eq_arena(arena_v: [u8], off: u64, key: [u8]) -> bool {
+    let n = key.len()
+    if n >= 8u64 {
+        if n <= 16u64 {
+            let tail = n - 8u64
+            return std.bytes.load_u64_le(arena_v, off) == std.bytes.load_u64_le(key, 0u64)
+                && std.bytes.load_u64_le(arena_v, off + tail) == std.bytes.load_u64_le(key, tail)
+        }
+        return eq_long_arena(arena_v, off, key)
+    }
+    if n >= 4u64 {
+        let tail = n - 4u64
+        return std.bytes.load_u32_le(arena_v, off) == std.bytes.load_u32_le(key, 0u64)
+            && std.bytes.load_u32_le(arena_v, off + tail) == std.bytes.load_u32_le(key, tail)
+    }
+    if n == 0u64 { return true }
+    if arena_v[off] != key[0] { return false }
+    if n == 1u64 { return true }
+    if arena_v[off + 1u64] != key[1] { return false }
+    if n == 2u64 { return true }
+    arena_v[off + 2u64] == key[2]
+}
+
+/// Reserve arena with tight 1.25x growth instead of 2x Vec doubling (saves ~15-20% RSS!).
+@inline
+fn reserve_tight(mut arena: Vec<u8>, extra: u64) {
+    let need = arena.len() + extra
+    if need > arena.cap() {
+        let cur = arena.cap()
+        let grown = cur + (cur >> 2u64) + 4096u64
+        let target = if grown > need { grown } else { need }
+        arena.reserve(target - arena.len())
+    }
+}
+
+@inline
+fn append_record(mut arena: Vec<u8>, key: [u8], val: [u8]) -> u32 {
+    let klen = key.len()
+    let vlen = val.len()
+    let off = arena.len().to_u32()
+    if klen < 128u64 && vlen < 128u64 {
+        reserve_tight(mut arena, 2u64 + klen + vlen)
+        arena.push(klen.to_u8())
+        arena.push(vlen.to_u8())
+    } else {
+        reserve_tight(mut arena, 9u64 + klen + vlen)
+        arena.push(128u8)
+        push_u32_le_vec(mut arena, klen.to_u32())
+        push_u32_le_vec(mut arena, vlen.to_u32())
+    }
+    arena.push_bytes(key)
+    arena.push_bytes(val)
+    off
+}
+
+@inline
+fn write_u32_le_mut(mut arena: Vec<u8>, off: u64, x: u32) {
+    arena[off] = (x & 255u32).to_u8()
+    arena[off + 1u64] = ((x >> 8u32) & 255u32).to_u8()
+    arena[off + 2u64] = ((x >> 16u32) & 255u32).to_u8()
+    arena[off + 3u64] = ((x >> 24u32) & 255u32).to_u8()
+}
+
+/// Overwrite value bytes in place via single hardware `copy_from_slice` (memcpy) if `new_val.len() <= rec.vlen`.
+@inline(always)
+@overflow(wrap)
+fn try_overwrite_in_place(mut arena: Vec<u8>, off: u64, rec: ArenaRecord, new_val: [u8]) -> (bool, u64) {
+    let nv = new_val.len()
+    if nv > rec.vlen {
+        return (false, 0u64)
+    }
+    if nv != rec.vlen {
+        if rec.hdr_len == 2u64 {
+            arena[off + 1u64] = nv.to_u8()
+        } else {
+            arena.put_u32_le(off + 5u64, nv.to_u32())
+        }
+    }
+    if nv > 0u64 {
+        arena.copy_from_slice(rec.val_off, new_val, 0u64, nv)
+    }
+    (true, rec.vlen - nv)
+}
+
+@derive(Copy)
+pub struct TableStats {
+    pub len: u64,
+    pub capacity: u64,
+    pub arena_bytes: u64,
+    pub dead_bytes: u64,
+    pub approx_total_bytes: u64,
+    pub total_probes: u64,
+    pub lookups: u64,
+    pub compactions: u64,
+}
+
+// ============================================================================
+// ARCHITECTURE 1: `PackedArenaSwiss`
+// NEON/AVX2 16-way SIMD ctrl bytes + 8-byte slots + tightly-grown packed byte arena!
+// Target: ~19-28 B/key overhead!
+// ============================================================================
+
+pub struct PackedArenaSwiss {
+    pub ctrl: Vec<u8>,
+    pub slots: Vec<u64>,
+    pub arena: Vec<u8>,
+    pub len: u64,
+    pub growth_left: u64,
+    pub mask: u64,
+    pub dead_bytes: u64,
+    pub compactions: u64,
+    pub total_probes: u64,
+    pub lookups: u64,
+}
+
+pub fn PackedArenaSwiss.new() -> PackedArenaSwiss {
+    PackedArenaSwiss.with_capacity(16u64)
+}
+
+pub fn PackedArenaSwiss.with_capacity(min_cap: u64) -> PackedArenaSwiss {
+    let cap: u64 = 16u64
+    while cap < min_cap {
+        cap = cap << 1u64
+    }
+    let ctrl = Vec.with_capacity<u8>(cap + GROUP_WIDTH)
+    for _ in 0..cap + GROUP_WIDTH {
+        ctrl.push(CTRL_EMPTY)
+    }
+    let slots = Vec.with_capacity<u64>(cap)
+    for _ in 0..cap {
+        slots.push(0u64)
+    }
+    PackedArenaSwiss {
+        ctrl: move ctrl,
+        slots: move slots,
+        arena: Vec.with_capacity<u8>(256u64),
+        len: 0u64,
+        growth_left: (cap * 7u64) / 8u64, // 87.5% SwissTable max load!
+        mask: cap - 1u64,
+        dead_bytes: 0u64,
+        compactions: 0u64,
+        total_probes: 0u64,
+        lookups: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+fn PackedArenaSwiss.set_ctrl(mut t: PackedArenaSwiss, idx: u64, tag: u8) {
+    t.ctrl[idx] = tag
+    if idx < GROUP_WIDTH {
+        t.ctrl[idx + t.mask + 1u64] = tag
+    }
+}
+
+/// Find slot index of `key` using 16-way hardware SIMD probing with zero-call inline short-record check!
+@inline(always)
+@overflow(wrap)
+pub fn PackedArenaSwiss.find_slot(t: PackedArenaSwiss, key: [u8], key_hash: u64) -> Option<u64> {
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let ctrl_v = t.ctrl.view_of()
+    let slots_v = t.slots.view_of()
+    let arena_v = t.arena.view_of()
+    let klen = key.len()
+    let mask = t.mask
+    let pos = key_hash & mask
+    let step: u64 = 0u64
+
+    while true {
+        let grp = std.simd.u8x16.load(ctrl_v, pos)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let bit = m.trailing_zeros().to_u64()
+            let idx = (pos + bit) & mask
+            let off = slot_off(slots_v[idx])
+            let b0 = arena_v[off]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && fast_eq_arena(arena_v, off + 2u64, key) {
+                    return Option.Some(idx)
+                }
+            } else {
+                let rec = decode_record_long(arena_v, off)
+                if rec.klen == klen && eq_long_arena(arena_v, rec.key_off, key) {
+                    return Option.Some(idx)
+                }
+            }
+            m = m & (m - 1u32)
+        }
+        let em = std.simd.boolx16.bitmask(grp == empty_vec)
+        if em != 0u32 {
+            return Option.None
+        }
+        step = step + GROUP_WIDTH
+        pos = (pos + step) & mask
+    }
+    Option.None
+}
+
+/// Counted-probe lookup for benchmarking probe lengths.
+@inline
+@overflow(wrap)
+pub fn PackedArenaSwiss.find_slot_counted(mut t: PackedArenaSwiss, key: [u8], key_hash: u64) -> Option<u64> {
+    t.lookups = t.lookups + 1u64
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let ctrl_v = t.ctrl.view_of()
+    let slots_v = t.slots.view_of()
+    let arena_v = t.arena.view_of()
+    let klen = key.len()
+    let mask = t.mask
+    let pos = key_hash & mask
+    let step: u64 = 0u64
+
+    while true {
+        t.total_probes = t.total_probes + 1u64
+        let grp = std.simd.u8x16.load(ctrl_v, pos)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let bit = m.trailing_zeros().to_u64()
+            let idx = (pos + bit) & mask
+            let off = slot_off(slots_v[idx])
+            let b0 = arena_v[off]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && fast_eq_arena(arena_v, off + 2u64, key) {
+                    return Option.Some(idx)
+                }
+            } else {
+                let rec = decode_record_long(arena_v, off)
+                if rec.klen == klen && eq_long_arena(arena_v, rec.key_off, key) {
+                    return Option.Some(idx)
+                }
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            return Option.None
+        }
+        step = step + GROUP_WIDTH
+        pos = (pos + step) & mask
+    }
+    Option.None
+}
+
+@cold
+fn write_int_slot_resp(arena_v: [u8], val_off: u64, mut out: std.bytes.Bytes) {
+    let n = std.bytes.load_i64_le(arena_v, val_off)
+    let tmp = Vec.with_capacity<u8>(24u64)
+    tmp.push_i64(n)
+    redblood.resp.write_bulk(tmp, mut out)
+}
+
+pub const GET_FLAG_HAS_EXP: u8 = 1u8
+pub const GET_FLAG_UPDATE_LRU: u8 = 2u8
+
+/// Fused single-pass GET + RESP2 bulk write: 1 slot load, 1 header decode, 0 out-of-line calls!
+/// `flags`: bit 0 = `GET_FLAG_HAS_EXP`, bit 1 = `GET_FLAG_UPDATE_LRU`.
+/// Returns: 0 = miss, 1 = hit & RESP2 written, 2 = hit with active expiry (caller verifies TTL).
+@inline(always)
+@overflow(wrap)
+pub fn PackedArenaSwiss.fast_get_resp(
+    mut t: PackedArenaSwiss,
+    key: [u8],
+    key_hash: u64,
+    flags: u8,
+    now_sec: u64,
+    mut out: std.bytes.Bytes,
+) -> (u8, u64) {
+    let has_exp = (flags & GET_FLAG_HAS_EXP) != 0u8
+    let update_lru = (flags & GET_FLAG_UPDATE_LRU) != 0u8
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let ctrl_v = t.ctrl.view_of()
+    let slots_v = t.slots.view_of()
+    let arena_v = t.arena.view_of()
+    let klen = key.len()
+    let mask = t.mask
+    let pos = key_hash & mask
+    let step: u64 = 0u64
+
+    while true {
+        let grp = std.simd.u8x16.load(ctrl_v, pos)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let bit = m.trailing_zeros().to_u64()
+            let idx = (pos + bit) & mask
+            let sl = slots_v[idx]
+            let off = slot_off(sl)
+            let b0 = arena_v[off]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && fast_eq_arena(arena_v, off + 2u64, key) {
+                    if has_exp && slot_has_expiry(sl) {
+                        return (2u8, idx)
+                    }
+                    let vlen = arena_v[off + 1u64].to_u64()
+                    let val_off = off + 2u64 + klen
+                    if slot_kind(sl) == KIND_ARENA_INT {
+                        write_int_slot_resp(arena_v, val_off, mut out)
+                    } else {
+                        redblood.resp.write_bulk(arena_v[val_off..val_off + vlen], mut out)
+                    }
+                    if update_lru {
+                        let new_sl = slot_with_lru(sl, now_sec)
+                        if new_sl != sl {
+                            t.slots[idx] = new_sl
+                        }
+                    }
+                    return (1u8, idx)
+                }
+            } else {
+                let rec = decode_record_long(arena_v, off)
+                if rec.klen == klen && eq_long_arena(arena_v, rec.key_off, key) {
+                    if has_exp && slot_has_expiry(sl) {
+                        return (2u8, idx)
+                    }
+                    if slot_kind(sl) == KIND_ARENA_INT {
+                        write_int_slot_resp(arena_v, rec.val_off, mut out)
+                    } else {
+                        redblood.resp.write_bulk(arena_v[rec.val_off..rec.val_off + rec.vlen], mut out)
+                    }
+                    if update_lru {
+                        let new_sl = slot_with_lru(sl, now_sec)
+                        if new_sl != sl {
+                            t.slots[idx] = new_sl
+                        }
+                    }
+                    return (1u8, idx)
+                }
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            return (0u8, 0u64)
+        }
+        step = step + GROUP_WIDTH
+        pos = (pos + step) & mask
+    }
+    (0u8, 0u64)
+}
+
+/// Fused single-pass GET writing RESP2 bulk directly from packed arena into `out`!
+@inline(always)
+@overflow(wrap)
+pub fn PackedArenaSwiss.get_write_resp(t: PackedArenaSwiss, key: [u8], key_hash: u64, mut out: std.bytes.Bytes) -> bool {
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let ctrl_v = t.ctrl.view_of()
+    let slots_v = t.slots.view_of()
+    let arena_v = t.arena.view_of()
+    let klen = key.len()
+    let mask = t.mask
+    let pos = key_hash & mask
+    let step: u64 = 0u64
+
+    while true {
+        let grp = std.simd.u8x16.load(ctrl_v, pos)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let bit = m.trailing_zeros().to_u64()
+            let idx = (pos + bit) & mask
+            let off = slot_off(slots_v[idx])
+            let b0 = arena_v[off]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && fast_eq_arena(arena_v, off + 2u64, key) {
+                    let vlen = arena_v[off + 1u64].to_u64()
+                    let val_off = off + 2u64 + klen
+                    redblood.resp.write_bulk(arena_v[val_off..val_off + vlen], mut out)
+                    return true
+                }
+            } else {
+                let rec = decode_record_long(arena_v, off)
+                if rec.klen == klen && eq_long_arena(arena_v, rec.key_off, key) {
+                    redblood.resp.write_bulk(arena_v[rec.val_off..rec.val_off + rec.vlen], mut out)
+                    return true
+                }
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            redblood.resp.write_null_bulk(mut out)
+            return false
+        }
+        step = step + GROUP_WIDTH
+        pos = (pos + step) & mask
+    }
+    redblood.resp.write_null_bulk(mut out)
+    false
+}
+
+/// Software-pipelined 4-way interleaved GET probe for a batch of 4 independent keys!
+/// Overlaps DRAM accesses across `ctrl[]` -> `slots[]` -> `arena[]` on Apple Silicon's out-of-order ROB.
+/// Writes exact RESP2 replies into `out` and records per-key `(reply_off, reply_len)` in `reply_off[k0..k3]`.
+/// Returns number of hits (4 = all hits; falls back cleanly to exact `fast_get_resp` on collision/miss/expiry/int).
+@inline(never)
+@overflow(wrap)
+pub fn PackedArenaSwiss.get4_pipelined_resp(
+    mut t: PackedArenaSwiss,
+    k0: [u8], h0: u64,
+    k1: [u8], h1: u64,
+    k2: [u8], h2: u64,
+    k3: [u8], h3: u64,
+    mut out: std.bytes.Bytes,
+) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+    let ctrl_v = t.ctrl.view_of()
+    let slots_v = t.slots.view_of()
+    let arena_v = t.arena.view_of()
+    let mask = t.mask
+
+    // Stage 1: Compute 4 positions & load 4 independent SIMD ctrl groups in parallel!
+    let p0 = h0 & mask
+    let p1 = h1 & mask
+    let p2 = h2 & mask
+    let p3 = h3 & mask
+
+    let g0 = std.simd.u8x16.load(ctrl_v, p0)
+    let g1 = std.simd.u8x16.load(ctrl_v, p1)
+    let g2 = std.simd.u8x16.load(ctrl_v, p2)
+    let g3 = std.simd.u8x16.load(ctrl_v, p3)
+
+    let m0 = std.simd.boolx16.bitmask(g0 == std.simd.u8x16.splat(h2_tag(h0)))
+    let m1 = std.simd.boolx16.bitmask(g1 == std.simd.u8x16.splat(h2_tag(h1)))
+    let m2 = std.simd.boolx16.bitmask(g2 == std.simd.u8x16.splat(h2_tag(h2)))
+    let m3 = std.simd.boolx16.bitmask(g3 == std.simd.u8x16.splat(h2_tag(h3)))
+
+    // Stage 2: Load 4 candidate 8-byte slots in parallel (overlaps DRAM misses to `slots[]`!)
+    let sl0 = if m0 != 0u32 { slots_v[(p0 + m0.trailing_zeros().to_u64()) & mask] } else { 18446744073709551615u64 }
+    let sl1 = if m1 != 0u32 { slots_v[(p1 + m1.trailing_zeros().to_u64()) & mask] } else { 18446744073709551615u64 }
+    let sl2 = if m2 != 0u32 { slots_v[(p2 + m2.trailing_zeros().to_u64()) & mask] } else { 18446744073709551615u64 }
+    let sl3 = if m3 != 0u32 { slots_v[(p3 + m3.trailing_zeros().to_u64()) & mask] } else { 18446744073709551615u64 }
+
+    // Stage 3: Speculatively touch arena header bytes for all 4 candidates to overlap DRAM misses!
+    let o0 = slot_off(sl0)
+    let o1 = slot_off(sl1)
+    let o2 = slot_off(sl2)
+    let o3 = slot_off(sl3)
+    let b0 = if (sl0 >> 60u64) == 0u64 { arena_v[o0] } else { 255u8 }
+    let b1 = if (sl1 >> 60u64) == 0u64 { arena_v[o1] } else { 255u8 }
+    let b2 = if (sl2 >> 60u64) == 0u64 { arena_v[o2] } else { 255u8 }
+    let b3 = if (sl3 >> 60u64) == 0u64 { arena_v[o3] } else { 255u8 }
+
+    // Stage 4: Verify & encode RESP2 bulk replies (exact fallback on non-fast-path!)
+    let hits: u64 = 0u64
+
+    let r0s = out.len()
+    if b0 < 128u8 && b0.to_u64() == k0.len() && fast_eq_arena(arena_v, o0 + 2u64, k0) {
+        let vl = arena_v[o0 + 1u64].to_u64()
+        let vo = o0 + 2u64 + k0.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else {
+        let (st0, _) = t.fast_get_resp(k0, h0, 0u8, 0u64, mut out)
+        if st0 == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+    }
+    let r0l = out.len() - r0s
+
+    let r1s = out.len()
+    if b1 < 128u8 && b1.to_u64() == k1.len() && fast_eq_arena(arena_v, o1 + 2u64, k1) {
+        let vl = arena_v[o1 + 1u64].to_u64()
+        let vo = o1 + 2u64 + k1.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else {
+        let (st1, _) = t.fast_get_resp(k1, h1, 0u8, 0u64, mut out)
+        if st1 == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+    }
+    let r1l = out.len() - r1s
+
+    let r2s = out.len()
+    if b2 < 128u8 && b2.to_u64() == k2.len() && fast_eq_arena(arena_v, o2 + 2u64, k2) {
+        let vl = arena_v[o2 + 1u64].to_u64()
+        let vo = o2 + 2u64 + k2.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else {
+        let (st2, _) = t.fast_get_resp(k2, h2, 0u8, 0u64, mut out)
+        if st2 == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+    }
+    let r2l = out.len() - r2s
+
+    let r3s = out.len()
+    if b3 < 128u8 && b3.to_u64() == k3.len() && fast_eq_arena(arena_v, o3 + 2u64, k3) {
+        let vl = arena_v[o3 + 1u64].to_u64()
+        let vo = o3 + 2u64 + k3.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else {
+        let (st3, _) = t.fast_get_resp(k3, h3, 0u8, 0u64, mut out)
+        if st3 == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+    }
+    let r3l = out.len() - r3s
+
+    (hits, r0s, r0l, r1s, r1l, r2s, r2l, r3s, r3l)
+}
+
+@overflow(wrap)
+fn PackedArenaSwiss.find_insert_slot(t: PackedArenaSwiss, key_hash: u64) -> u64 {
+    let ctrl_v = t.ctrl.view_of()
+    let mask = t.mask
+    let pos = key_hash & mask
+    let step: u64 = 0u64
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let del_vec = std.simd.u8x16.splat(CTRL_DELETED)
+    while true {
+        let grp = std.simd.u8x16.load(ctrl_v, pos)
+        let m = std.simd.boolx16.bitmask((grp == empty_vec) | (grp == del_vec))
+        if m != 0u32 {
+            let bit = m.trailing_zeros().to_u64()
+            return (pos + bit) & mask
+        }
+        step = step + GROUP_WIDTH
+        pos = (pos + step) & mask
+    }
+    0u64
+}
+
+@overflow(wrap)
+fn PackedArenaSwiss.rehash(mut t: PackedArenaSwiss, new_cap: u64) {
+    let old_cap = t.mask + 1u64
+    let old_ctrl = std.mem.replace(mut t.ctrl, Vec.with_capacity<u8>(new_cap + GROUP_WIDTH))
+    let old_slots = std.mem.replace(mut t.slots, Vec.with_capacity<u64>(new_cap))
+    for _ in 0..new_cap + GROUP_WIDTH {
+        t.ctrl.push(CTRL_EMPTY)
+    }
+    for _ in 0..new_cap {
+        t.slots.push(0u64)
+    }
+    t.mask = new_cap - 1u64
+    let arena_v = t.arena.view_of()
+    let count: u64 = 0u64
+    for i in 0..old_cap {
+        let c = old_ctrl[i]
+        if (c & 128u8) == 0u8 {
+            let sl = old_slots[i]
+            let off = slot_off(sl)
+            let rec = decode_record(arena_v, off)
+            let kh = redblood.compact.hash_key_bytes(arena_v[rec.key_off..rec.val_off])
+            let dst = t.find_insert_slot(kh)
+            t.set_ctrl(dst, h2_tag(kh))
+            t.slots[dst] = sl
+            count = count + 1u64
+        }
+    }
+    t.len = count
+    t.growth_left = ((new_cap * 7u64) / 8u64) - count
+}
+
+/// Compact dead bytes out of `arena`, rewriting live records contiguously and updating `slots`.
+pub fn PackedArenaSwiss.compact_arena(mut t: PackedArenaSwiss) {
+    let old_arena = std.mem.replace(mut t.arena, Vec.with_capacity<u8>(t.arena.len() - t.dead_bytes + 256u64))
+    let old_v = old_arena.view_of()
+    let cap = t.mask + 1u64
+    for i in 0..cap {
+        if (t.ctrl[i] & 128u8) == 0u8 {
+            let sl = t.slots[i]
+            let off = slot_off(sl)
+            let rec = decode_record(old_v, off)
+            let new_off = t.arena.len().to_u32()
+            t.arena.push_bytes(old_v[off..off + rec.total_len])
+            let keep_meta = sl & (MASK_32 ^ 18446744073709551615u64)
+            t.slots[i] = keep_meta | new_off.to_u64()
+        }
+    }
+    t.dead_bytes = 0u64
+    t.compactions = t.compactions + 1u64
+}
+
+@inline
+@overflow(wrap)
+pub fn PackedArenaSwiss.set(mut t: PackedArenaSwiss, key: [u8], key_hash: u64, val: [u8], now_sec: u64) {
+    let _ = t.set_str_accounting(key, key_hash, val, false, now_sec)
+}
+
+@overflow(wrap)
+pub fn PackedArenaSwiss.del(mut t: PackedArenaSwiss, key: [u8], key_hash: u64) -> bool {
+    let .Some(idx) = t.find_slot(key, key_hash) else {
+        return false
+    }
+    let off = slot_off(t.slots[idx])
+    let rec = decode_record(t.arena.view_of(), off)
+    t.dead_bytes = t.dead_bytes + rec.total_len
+    t.set_ctrl(idx, CTRL_DELETED)
+    t.slots[idx] = 0u64
+    t.len = t.len - 1u64
+    if t.dead_bytes > 65536u64 && t.dead_bytes * 2u64 > t.arena.len() {
+        t.compact_arena()
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+fn read_i64_le_slice(b: [u8], off: u64) -> i64 {
+    let lo = read_u32_le_slice(b, off)
+    let hi = read_u32_le_slice(b, off + 4u64)
+    (lo | (hi << 32u64)).to_i64()
+}
+
+@inline
+@overflow(wrap)
+fn write_i64_le_mut(mut arena: Vec<u8>, off: u64, x: i64) {
+    let u = x.to_u64()
+    write_u32_le_mut(mut arena, off, (u & 4294967295u64).to_u32())
+    write_u32_le_mut(mut arena, off + 4u64, ((u >> 32u64) & 4294967295u64).to_u32())
+}
+
+@inline
+@overflow(wrap)
+fn append_int_record(mut arena: Vec<u8>, key: [u8], val: i64) -> u32 {
+    let klen = key.len()
+    let off = arena.len().to_u32()
+    if klen < 128u64 {
+        reserve_tight(mut arena, 2u64 + klen + 8u64)
+        arena.push(klen.to_u8())
+        arena.push(8u8)
+    } else {
+        reserve_tight(mut arena, 9u64 + klen + 8u64)
+        arena.push(128u8)
+        push_u32_le_vec(mut arena, klen.to_u32())
+        push_u32_le_vec(mut arena, 8u32)
+    }
+    arena.push_bytes(key)
+    let u = val.to_u64()
+    push_u32_le_vec(mut arena, (u & 4294967295u64).to_u32())
+    push_u32_le_vec(mut arena, ((u >> 32u64) & 4294967295u64).to_u32())
+    off
+}
+
+/// Write value at slot `idx` as RESP2 bulk directly into `out` (handles both `KIND_ARENA_STR` and `KIND_ARENA_INT`!).
+@inline
+@overflow(wrap)
+pub fn PackedArenaSwiss.write_slot_resp(t: PackedArenaSwiss, idx: u64, mut out: std.bytes.Bytes) {
+    let sl = t.slots[idx]
+    let arena_v = t.arena.view_of()
+    let off = slot_off(sl)
+    let rec = decode_record(arena_v, off)
+    if slot_kind(sl) == KIND_ARENA_INT {
+        let n = read_i64_le_slice(arena_v, rec.val_off)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        redblood.resp.write_bulk(tmp, mut out)
+    } else {
+        redblood.resp.write_bulk(arena_v[rec.val_off..rec.val_off + rec.vlen], mut out)
+    }
+}
+
+/// Extract value at slot `idx` as owned `Vec<u8>` (handles both `KIND_ARENA_STR` and `KIND_ARENA_INT`).
+pub fn PackedArenaSwiss.slot_val_to_vec(t: PackedArenaSwiss, idx: u64) -> Vec<u8> {
+    let sl = t.slots[idx]
+    let arena_v = t.arena.view_of()
+    let off = slot_off(sl)
+    let rec = decode_record(arena_v, off)
+    if slot_kind(sl) == KIND_ARENA_INT {
+        let n = read_i64_le_slice(arena_v, rec.val_off)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        tmp
+    } else {
+        arena_v[rec.val_off..rec.val_off + rec.vlen].to_vec()
+    }
+}
+
+/// Extract key bytes at slot `idx` as owned `Vec<u8>`.
+pub fn PackedArenaSwiss.slot_key_to_vec(t: PackedArenaSwiss, idx: u64) -> Vec<u8> {
+    let off = slot_off(t.slots[idx])
+    let arena_v = t.arena.view_of()
+    let rec = decode_record(arena_v, off)
+    arena_v[rec.key_off..rec.val_off].to_vec()
+}
+
+/// String byte length of value at slot `idx`.
+pub fn PackedArenaSwiss.slot_val_len(t: PackedArenaSwiss, idx: u64) -> u64 {
+    let sl = t.slots[idx]
+    let arena_v = t.arena.view_of()
+    let off = slot_off(sl)
+    let rec = decode_record(arena_v, off)
+    if slot_kind(sl) == KIND_ARENA_INT {
+        let n = read_i64_le_slice(arena_v, rec.val_off)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        tmp.len()
+    } else {
+        rec.vlen
+    }
+}
+
+/// Approximate memory bytes for slot `idx` (for `MEMORY USAGE` and `used_memory` accounting).
+@inline
+pub fn PackedArenaSwiss.slot_approx_bytes(t: PackedArenaSwiss, idx: u64) -> u64 {
+    let off = slot_off(t.slots[idx])
+    let rec = decode_record(t.arena.view_of(), off)
+    rec.total_len + 16u64
+}
+
+/// Insert or overwrite a key with an `i64` counter (`KIND_ARENA_INT` — 0 allocs in place!).
+/// Returns `(old_approx_bytes, new_approx_bytes, had_expiry)`.
+@overflow(wrap)
+pub fn PackedArenaSwiss.set_int_accounting(mut t: PackedArenaSwiss, key: [u8], key_hash: u64, val: i64, has_expiry: bool, now_sec: u64) -> (u64, u64, bool) {
+    match t.find_slot(key, key_hash) {
+        .Some(idx) => {
+            let sl = t.slots[idx]
+            let had_exp = slot_has_expiry(sl)
+            let off = slot_off(sl)
+            let rec = decode_record(t.arena.view_of(), off)
+            let old_b = rec.total_len + 16u64
+            if slot_kind(sl) == KIND_ARENA_INT {
+                write_i64_le_mut(mut t.arena, rec.val_off, val)
+                t.slots[idx] = pack_slot(off.to_u32(), KIND_ARENA_INT, has_expiry, now_sec)
+                return (old_b, old_b, had_exp)
+            }
+            if rec.vlen >= 8u64 {
+                if rec.hdr_len == 2u64 {
+                    t.arena[off + 1u64] = 8u8
+                } else {
+                    write_u32_le_mut(mut t.arena, off + 5u64, 8u32)
+                }
+                write_i64_le_mut(mut t.arena, rec.val_off, val)
+                t.dead_bytes = t.dead_bytes + (rec.vlen - 8u64)
+                t.slots[idx] = pack_slot(off.to_u32(), KIND_ARENA_INT, has_expiry, now_sec)
+                let new_b = rec.hdr_len + rec.klen + 8u64 + 16u64
+                return (old_b, new_b, had_exp)
+            }
+            t.dead_bytes = t.dead_bytes + rec.total_len
+            let new_off = append_int_record(mut t.arena, key, val)
+            t.slots[idx] = pack_slot(new_off, KIND_ARENA_INT, has_expiry, now_sec)
+            let new_b = (if key.len() < 128u64 { 2u64 } else { 9u64 }) + key.len() + 8u64 + 16u64
+            if t.dead_bytes > 65536u64 && t.dead_bytes * 2u64 > t.arena.len() {
+                t.compact_arena()
+            }
+            (old_b, new_b, had_exp)
+        },
+        .None => {
+            if t.growth_left == 0u64 {
+                let cur_cap = t.mask + 1u64
+                let next_cap = if t.len * 2u64 <= (cur_cap * 7u64) / 8u64 { cur_cap } else { cur_cap << 1u64 }
+                t.rehash(next_cap)
+            }
+            let dst = t.find_insert_slot(key_hash)
+            let was_empty = t.ctrl[dst] == CTRL_EMPTY
+            let off = append_int_record(mut t.arena, key, val)
+            t.set_ctrl(dst, h2_tag(key_hash))
+            t.slots[dst] = pack_slot(off, KIND_ARENA_INT, has_expiry, now_sec)
+            t.len = t.len + 1u64
+            if was_empty && t.growth_left > 0u64 {
+                t.growth_left = t.growth_left - 1u64
+            }
+            let new_b = (if key.len() < 128u64 { 2u64 } else { 9u64 }) + key.len() + 8u64 + 16u64
+            (0u64, new_b, false)
+        },
+    }
+}
+
+/// Insert or overwrite string key with single-pass probe + hardware memcpy in-place overwrite!
+/// Avoids double `decode_record` and skips dirtying `slots[idx]` if the slot word is unchanged!
+@overflow(wrap)
+pub fn PackedArenaSwiss.set_str_accounting(mut t: PackedArenaSwiss, key: [u8], key_hash: u64, val: [u8], has_expiry: bool, now_sec: u64) -> (u64, u64, bool) {
+    let klen = key.len()
+    let nv = val.len()
+    let hdr_new = if klen < 128u64 && nv < 128u64 { 2u64 } else { 9u64 }
+    let new_b = hdr_new + klen + nv + 16u64
+
+    // Single-pass SIMD probe directly fused with in-place overwrite
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let mask = t.mask
+    let pos = key_hash & mask
+    let step: u64 = 0u64
+
+    while true {
+        let ctrl_v = t.ctrl.view_of()
+        let grp = std.simd.u8x16.load(ctrl_v, pos)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let bit = m.trailing_zeros().to_u64()
+            let idx = (pos + bit) & mask
+            let sl = t.slots[idx]
+            let off = slot_off(sl)
+            let arena_v = t.arena.view_of()
+            let b0 = arena_v[off]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && fast_eq_arena(arena_v, off + 2u64, key) {
+                    let had_exp = slot_has_expiry(sl)
+                    let old_vlen = arena_v[off + 1u64].to_u64()
+                    let old_total = 2u64 + klen + old_vlen
+                    let old_b = old_total + 16u64
+                    if nv <= old_vlen {
+                        if nv != old_vlen {
+                            t.arena[off + 1u64] = nv.to_u8()
+                            t.dead_bytes = t.dead_bytes + (old_vlen - nv)
+                        }
+                        if nv > 0u64 {
+                            t.arena.copy_from_slice(off + 2u64 + klen, val, 0u64, nv)
+                        }
+                        let new_sl = pack_slot(off.to_u32(), KIND_ARENA_STR, has_expiry, now_sec)
+                        if new_sl != sl {
+                            t.slots[idx] = new_sl
+                        }
+                        return (old_b, 2u64 + klen + nv + 16u64, had_exp)
+                    }
+                    t.dead_bytes = t.dead_bytes + old_total
+                    let new_off = append_record(mut t.arena, key, val)
+                    t.slots[idx] = pack_slot(new_off, KIND_ARENA_STR, has_expiry, now_sec)
+                    if t.dead_bytes > 65536u64 && t.dead_bytes * 2u64 > t.arena.len() {
+                        t.compact_arena()
+                    }
+                    return (old_b, new_b, had_exp)
+                }
+            } else {
+                let rec = decode_record_long(arena_v, off)
+                if rec.klen == klen && eq_long_arena(arena_v, rec.key_off, key) {
+                    let had_exp = slot_has_expiry(sl)
+                    let old_b = rec.total_len + 16u64
+                    let (in_place, shrunk) = try_overwrite_in_place(mut t.arena, off, rec, val)
+                    if in_place {
+                        t.dead_bytes = t.dead_bytes + shrunk
+                        let new_sl = pack_slot(off.to_u32(), KIND_ARENA_STR, has_expiry, now_sec)
+                        if new_sl != sl {
+                            t.slots[idx] = new_sl
+                        }
+                        return (old_b, rec.hdr_len + rec.klen + nv + 16u64, had_exp)
+                    }
+                    t.dead_bytes = t.dead_bytes + rec.total_len
+                    let new_off = append_record(mut t.arena, key, val)
+                    t.slots[idx] = pack_slot(new_off, KIND_ARENA_STR, has_expiry, now_sec)
+                    if t.dead_bytes > 65536u64 && t.dead_bytes * 2u64 > t.arena.len() {
+                        t.compact_arena()
+                    }
+                    return (old_b, new_b, had_exp)
+                }
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            break
+        }
+        step = step + GROUP_WIDTH
+        pos = (pos + step) & mask
+    }
+
+    // Key not found: insert new record
+    if t.growth_left == 0u64 {
+        let cur_cap = t.mask + 1u64
+        let next_cap = if t.len * 2u64 <= (cur_cap * 7u64) / 8u64 { cur_cap } else { cur_cap << 1u64 }
+        t.rehash(next_cap)
+    }
+    let dst = t.find_insert_slot(key_hash)
+    let was_empty = t.ctrl[dst] == CTRL_EMPTY
+    let off = append_record(mut t.arena, key, val)
+    t.set_ctrl(dst, tag)
+    t.slots[dst] = pack_slot(off, KIND_ARENA_STR, has_expiry, now_sec)
+    t.len = t.len + 1u64
+    if was_empty && t.growth_left > 0u64 {
+        t.growth_left = t.growth_left - 1u64
+    }
+    (0u64, new_b, false)
+}
+
+/// Delete key returning `Option<(approx_bytes, had_expiry)>`.
+@overflow(wrap)
+pub fn PackedArenaSwiss.del_accounting(mut t: PackedArenaSwiss, key: [u8], key_hash: u64) -> Option<(u64, bool)> {
+    let .Some(idx) = t.find_slot(key, key_hash) else {
+        return Option.None
+    }
+    let sl = t.slots[idx]
+    let had_exp = slot_has_expiry(sl)
+    let off = slot_off(sl)
+    let rec = decode_record(t.arena.view_of(), off)
+    let old_b = rec.total_len + 16u64
+    t.dead_bytes = t.dead_bytes + rec.total_len
+    t.set_ctrl(idx, CTRL_DELETED)
+    t.slots[idx] = 0u64
+    t.len = t.len - 1u64
+    if t.dead_bytes > 65536u64 && t.dead_bytes * 2u64 > t.arena.len() {
+        t.compact_arena()
+    }
+    Option.Some((old_b, had_exp))
+}
+
+/// Read `i64` counter at `idx` if `KIND_ARENA_INT`, else `Option.None`.
+@inline
+pub fn PackedArenaSwiss.slot_as_int(t: PackedArenaSwiss, idx: u64) -> Option<i64> {
+    let sl = t.slots[idx]
+    if slot_kind(sl) != KIND_ARENA_INT {
+        return Option.None
+    }
+    let arena_v = t.arena.view_of()
+    let rec = decode_record(arena_v, slot_off(sl))
+    Option.Some(read_i64_le_slice(arena_v, rec.val_off))
+}
+
+/// Overwrite an existing `KIND_ARENA_INT` slot in place (0 allocs!).
+@inline
+@overflow(wrap)
+pub fn PackedArenaSwiss.update_int_slot(mut t: PackedArenaSwiss, idx: u64, next: i64, now_sec: u64) {
+    let sl = t.slots[idx]
+    let off = slot_off(sl)
+    let rec = decode_record(t.arena.view_of(), off)
+    write_i64_le_mut(mut t.arena, rec.val_off, next)
+    t.slots[idx] = slot_with_lru(sl, now_sec)
+}
+
+/// Sample up to 16 occupied slots starting at `cursor` and return the most-idle key + next cursor.
+@overflow(wrap)
+pub fn PackedArenaSwiss.sample_lru_victim(t: PackedArenaSwiss, cursor: u64, now_sec: u64) -> Option<(Vec<u8>, u64)> {
+    if t.len == 0u64 {
+        return Option.None
+    }
+    let cap = t.mask + 1u64
+    let pos = cursor & t.mask
+    let checked: u64 = 0u64
+    let sampled: u64 = 0u64
+    let best_idx: u64 = 0u64
+    let best_idle: u64 = 0u64
+    let has_best = false
+
+    while checked < cap && sampled < 16u64 {
+        if (t.ctrl[pos] & 128u8) == 0u8 {
+            let idle = slot_idle_sec(t.slots[pos], now_sec)
+            if !has_best || idle >= best_idle {
+                best_idle = idle
+                best_idx = pos
+                has_best = true
+            }
+            sampled = sampled + 1u64
+        }
+        pos = (pos + 1u64) & t.mask
+        checked = checked + 1u64
+    }
+    if has_best {
+        Option.Some((t.slot_key_to_vec(best_idx), pos))
+    } else {
+        Option.None
+    }
+}
+
+/// Reset table completely (for `FLUSHDB` / `FLUSHALL`).
+pub fn PackedArenaSwiss.clear(mut t: PackedArenaSwiss) {
+    let cap = t.mask + 1u64
+    for i in 0..cap + GROUP_WIDTH {
+        t.ctrl[i] = CTRL_EMPTY
+    }
+    for i in 0..cap {
+        t.slots[i] = 0u64
+    }
+    t.arena.clear()
+    t.len = 0u64
+    t.growth_left = (cap * 7u64) / 8u64
+    t.dead_bytes = 0u64
+}
+
+pub fn PackedArenaSwiss.stats(t: PackedArenaSwiss) -> TableStats {
+    let total = t.ctrl.cap() + t.slots.cap() * 8u64 + t.arena.cap()
+    TableStats {
+        len: t.len,
+        capacity: t.mask + 1u64,
+        arena_bytes: t.arena.len(),
+        dead_bytes: t.dead_bytes,
+        approx_total_bytes: total,
+        total_probes: t.total_probes,
+        lookups: t.lookups,
+        compactions: t.compactions,
+    }
+}
+
+// ============================================================================
+// ARCHITECTURE 2: `CacheBucketTable` (F14 / DashTable-inspired Co-Located Buckets)
+// Each 16-slot bucket co-locates 16 ctrl bytes + 16 u64 slots contiguously!
+// ============================================================================
+
+struct Bucket16 {
+    ctrl: [u8; 16],
+    slots: [u64; 16],
+}
+
+fn Bucket16.empty() -> Bucket16 {
+    Bucket16 {
+        ctrl: [
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY,
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY,
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY,
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY,
+        ],
+        slots: [
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        ],
+    }
+}
+
+pub struct CacheBucketTable {
+    buckets: Vec<Bucket16>,
+    pub arena: Vec<u8>,
+    pub len: u64,
+    pub growth_left: u64,
+    pub bmask: u64,
+    pub dead_bytes: u64,
+    pub compactions: u64,
+    pub total_probes: u64,
+    pub lookups: u64,
+}
+
+pub fn CacheBucketTable.new() -> CacheBucketTable {
+    CacheBucketTable.with_buckets(1u64)
+}
+
+pub fn CacheBucketTable.with_buckets(min_buckets: u64) -> CacheBucketTable {
+    let nb: u64 = 1u64
+    while nb < min_buckets {
+        nb = nb << 1u64
+    }
+    let buckets = Vec.with_capacity<Bucket16>(nb)
+    for _ in 0..nb {
+        buckets.push(Bucket16.empty())
+    }
+    CacheBucketTable {
+        buckets: move buckets,
+        arena: Vec.with_capacity<u8>(256u64),
+        len: 0u64,
+        growth_left: nb * 14u64, // 14/16 = 87.5% F14 load factor
+        bmask: nb - 1u64,
+        dead_bytes: 0u64,
+        compactions: 0u64,
+        total_probes: 0u64,
+        lookups: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn CacheBucketTable.find_counted(mut t: CacheBucketTable, key: [u8], key_hash: u64) -> Option<(u64, u64)> {
+    t.lookups = t.lookups + 1u64
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let arena_v = t.arena.view_of()
+    let bmask = t.bmask
+    let bidx = (key_hash >> 4u64) & bmask
+    let step: u64 = 0u64
+
+    while true {
+        t.total_probes = t.total_probes + 1u64
+        let grp = std.simd.u8x16.from_array(t.buckets[bidx].ctrl)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let lane = m.trailing_zeros().to_u64()
+            let off = slot_off(t.buckets[bidx].slots[lane])
+            let rec = decode_record(arena_v, off)
+            if rec.klen == key.len() && arena_v[rec.key_off..rec.val_off].eq(key) {
+                return Option.Some((bidx, lane))
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            return Option.None
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & bmask
+    }
+    Option.None
+}
+
+@inline
+@overflow(wrap)
+pub fn CacheBucketTable.get_write_resp(mut t: CacheBucketTable, key: [u8], key_hash: u64, mut out: std.bytes.Bytes) -> bool {
+    match t.find_counted(key, key_hash) {
+        .None => {
+            redblood.resp.write_null_bulk(mut out)
+            false
+        },
+        .Some((bidx, lane)) => {
+            let arena_v = t.arena.view_of()
+            let off = slot_off(t.buckets[bidx].slots[lane])
+            let rec = decode_record(arena_v, off)
+            redblood.resp.write_bulk(arena_v[rec.val_off..rec.val_off + rec.vlen], mut out)
+            true
+        },
+    }
+}
+
+@overflow(wrap)
+fn CacheBucketTable.find_insert_slot(t: CacheBucketTable, key_hash: u64) -> (u64, u64) {
+    let bmask = t.bmask
+    let bidx = (key_hash >> 4u64) & bmask
+    let step: u64 = 0u64
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let del_vec = std.simd.u8x16.splat(CTRL_DELETED)
+    while true {
+        let grp = std.simd.u8x16.from_array(t.buckets[bidx].ctrl)
+        let m = std.simd.boolx16.bitmask((grp == empty_vec) | (grp == del_vec))
+        if m != 0u32 {
+            return (bidx, m.trailing_zeros().to_u64())
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & bmask
+    }
+    (0u64, 0u64)
+}
+
+@overflow(wrap)
+fn CacheBucketTable.rehash(mut t: CacheBucketTable, new_nb: u64) {
+    let old_nb = t.bmask + 1u64
+    let old_buckets = std.mem.replace(mut t.buckets, Vec.with_capacity<Bucket16>(new_nb))
+    for _ in 0..new_nb {
+        t.buckets.push(Bucket16.empty())
+    }
+    t.bmask = new_nb - 1u64
+    let arena_v = t.arena.view_of()
+    let count: u64 = 0u64
+    for bi in 0..old_nb {
+        for lane in 0..GROUP_WIDTH {
+            let c = old_buckets[bi].ctrl[lane]
+            if (c & 128u8) == 0u8 {
+                let sl = old_buckets[bi].slots[lane]
+                let off = slot_off(sl)
+                let rec = decode_record(arena_v, off)
+                let kh = redblood.compact.hash_key_bytes(arena_v[rec.key_off..rec.val_off])
+                let (db, dl) = t.find_insert_slot(kh)
+                t.buckets[db].ctrl[dl] = h2_tag(kh)
+                t.buckets[db].slots[dl] = sl
+                count = count + 1u64
+            }
+        }
+    }
+    t.len = count
+    t.growth_left = new_nb * 14u64 - count
+}
+
+@overflow(wrap)
+pub fn CacheBucketTable.set(mut t: CacheBucketTable, key: [u8], key_hash: u64, val: [u8], now_sec: u64) {
+    match t.find_counted(key, key_hash) {
+        .Some((bidx, lane)) => {
+            let sl = t.buckets[bidx].slots[lane]
+            let off = slot_off(sl)
+            let rec = decode_record(t.arena.view_of(), off)
+            let (in_place, shrunk) = try_overwrite_in_place(mut t.arena, off, rec, val)
+            if in_place {
+                t.dead_bytes = t.dead_bytes + shrunk
+                t.buckets[bidx].slots[lane] = slot_with_lru(sl, now_sec)
+                return
+            }
+            t.dead_bytes = t.dead_bytes + rec.total_len
+            let new_off = append_record(mut t.arena, key, val)
+            t.buckets[bidx].slots[lane] = pack_slot(new_off, KIND_ARENA_STR, slot_has_expiry(sl), now_sec)
+        },
+        .None => {
+            if t.growth_left == 0u64 {
+                let cur_nb = t.bmask + 1u64
+                t.rehash(cur_nb << 1u64)
+            }
+            let (db, dl) = t.find_insert_slot(key_hash)
+            let was_empty = t.buckets[db].ctrl[dl] == CTRL_EMPTY
+            let off = append_record(mut t.arena, key, val)
+            t.buckets[db].ctrl[dl] = h2_tag(key_hash)
+            t.buckets[db].slots[dl] = pack_slot(off, KIND_ARENA_STR, false, now_sec)
+            t.len = t.len + 1u64
+            if was_empty && t.growth_left > 0u64 {
+                t.growth_left = t.growth_left - 1u64
+            }
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn CacheBucketTable.del(mut t: CacheBucketTable, key: [u8], key_hash: u64) -> bool {
+    let .Some((bidx, lane)) = t.find_counted(key, key_hash) else {
+        return false
+    }
+    let off = slot_off(t.buckets[bidx].slots[lane])
+    let rec = decode_record(t.arena.view_of(), off)
+    t.dead_bytes = t.dead_bytes + rec.total_len
+    t.buckets[bidx].ctrl[lane] = CTRL_DELETED
+    t.buckets[bidx].slots[lane] = 0u64
+    t.len = t.len - 1u64
+    true
+}
+
+pub fn CacheBucketTable.stats(t: CacheBucketTable) -> TableStats {
+    let total = t.buckets.cap() * 144u64 + t.arena.cap()
+    TableStats {
+        len: t.len,
+        capacity: (t.bmask + 1u64) * GROUP_WIDTH,
+        arena_bytes: t.arena.len(),
+        dead_bytes: t.dead_bytes,
+        approx_total_bytes: total,
+        total_probes: t.total_probes,
+        lookups: t.lookups,
+        compactions: t.compactions,
+    }
+}
+
+// ============================================================================
+// ARCHITECTURE 3: `SlabArenaSwiss` (NEON SwissTable + O(1) Size-Class Free-List Slabs)
+// Size classes: 32B, 64B, 128B, 256B with O(1) slot reuse on delete/overwrite (0 compaction stalls!)
+// ============================================================================
+
+const SLAB_NONE: u32 = 4294967295u32
+
+struct SizeClassSlab {
+    pub block_size: u64,
+    pub data: Vec<u8>,
+    pub free_list: Vec<u32>,
+}
+
+fn SizeClassSlab.new(block_size: u64) -> SizeClassSlab {
+    SizeClassSlab {
+        block_size,
+        data: Vec.with_capacity<u8>(block_size * 16u64),
+        free_list: Vec.new<u32>(),
+    }
+}
+
+@inline
+fn SizeClassSlab.alloc(mut sc: SizeClassSlab) -> u32 {
+    if !sc.free_list.is_empty() {
+        let popped = try { Option.Some(sc.free_list.pop()?) } catch { std.NotFound => Option.None<u32> }
+        if popped is .Some(slot) {
+            return slot
+        }
+    }
+    let idx = (sc.data.len() / sc.block_size).to_u32()
+    reserve_tight(mut sc.data, sc.block_size)
+    for _ in 0..sc.block_size {
+        sc.data.push(0u8)
+    }
+    idx
+}
+
+@inline
+fn SizeClassSlab.free(mut sc: SizeClassSlab, slot_idx: u32) {
+    sc.free_list.push(slot_idx)
+}
+
+@inline
+fn slab_class_for(total_bytes: u64) -> u64 {
+    if total_bytes <= 32u64 { 0u64 }
+    else if total_bytes <= 64u64 { 1u64 }
+    else if total_bytes <= 128u64 { 2u64 }
+    else if total_bytes <= 256u64 { 3u64 }
+    else { 4u64 } // overflow arena
+}
+
+pub struct SlabArenaSwiss {
+    pub ctrl: Vec<u8>,
+    /// Bits 0..31: block_idx (for class 0..3) or arena_off (for class 4); bits 61..63: slab class (0..4)
+    pub slots: Vec<u64>,
+    s32: SizeClassSlab,
+    s64: SizeClassSlab,
+    s128: SizeClassSlab,
+    s256: SizeClassSlab,
+    pub overflow: Vec<u8>,
+    pub len: u64,
+    pub growth_left: u64,
+    pub mask: u64,
+    pub total_probes: u64,
+    pub lookups: u64,
+}
+
+pub fn SlabArenaSwiss.new() -> SlabArenaSwiss {
+    let cap: u64 = 16u64
+    let ctrl = Vec.with_capacity<u8>(cap + GROUP_WIDTH)
+    for _ in 0..cap + GROUP_WIDTH { ctrl.push(CTRL_EMPTY) }
+    let slots = Vec.with_capacity<u64>(cap)
+    for _ in 0..cap { slots.push(0u64) }
+    SlabArenaSwiss {
+        ctrl: move ctrl,
+        slots: move slots,
+        s32: SizeClassSlab.new(32u64),
+        s64: SizeClassSlab.new(64u64),
+        s128: SizeClassSlab.new(128u64),
+        s256: SizeClassSlab.new(256u64),
+        overflow: Vec.new<u8>(),
+        len: 0u64,
+        growth_left: 14u64,
+        mask: cap - 1u64,
+        total_probes: 0u64,
+        lookups: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+fn SlabArenaSwiss.set_ctrl(mut t: SlabArenaSwiss, idx: u64, tag: u8) {
+    t.ctrl[idx] = tag
+    if idx < GROUP_WIDTH {
+        t.ctrl[idx + t.mask + 1u64] = tag
+    }
+}
+
+@inline
+fn write_record_at(mut buf: Vec<u8>, off: u64, key: [u8], val: [u8]) {
+    let klen = key.len()
+    let vlen = val.len()
+    let dst = off
+    if klen < 128u64 && vlen < 128u64 {
+        buf[dst] = klen.to_u8()
+        buf[dst + 1u64] = vlen.to_u8()
+        dst = dst + 2u64
+    } else {
+        buf[dst] = 128u8
+        write_u32_le_mut(mut buf, dst + 1u64, klen.to_u32())
+        write_u32_le_mut(mut buf, dst + 5u64, vlen.to_u32())
+        dst = dst + 9u64
+    }
+    for i in 0..klen { buf[dst + i] = key[i] }
+    dst = dst + klen
+    for i in 0..vlen { buf[dst + i] = val[i] }
+}
+
+@inline
+fn SlabArenaSwiss.slot_matches_key(t: SlabArenaSwiss, sl: u64, key: [u8]) -> bool {
+    let cls = slot_kind(sl)
+    let raw = slot_off(sl)
+    let (buf_v, off) = match cls {
+        0u64 => (t.s32.data.view_of(), raw * 32u64),
+        1u64 => (t.s64.data.view_of(), raw * 64u64),
+        2u64 => (t.s128.data.view_of(), raw * 128u64),
+        3u64 => (t.s256.data.view_of(), raw * 256u64),
+        _ => (t.overflow.view_of(), raw),
+    }
+    let rec = decode_record(buf_v, off)
+    rec.klen == key.len() && buf_v[rec.key_off..rec.val_off].eq(key)
+}
+
+@inline
+fn SlabArenaSwiss.slot_key_hash(t: SlabArenaSwiss, sl: u64) -> u64 {
+    let cls = slot_kind(sl)
+    let raw = slot_off(sl)
+    let (buf_v, off) = match cls {
+        0u64 => (t.s32.data.view_of(), raw * 32u64),
+        1u64 => (t.s64.data.view_of(), raw * 64u64),
+        2u64 => (t.s128.data.view_of(), raw * 128u64),
+        3u64 => (t.s256.data.view_of(), raw * 256u64),
+        _ => (t.overflow.view_of(), raw),
+    }
+    let rec = decode_record(buf_v, off)
+    redblood.compact.hash_key_bytes(buf_v[rec.key_off..rec.val_off])
+}
+
+@inline
+@overflow(wrap)
+pub fn SlabArenaSwiss.find_counted(mut t: SlabArenaSwiss, key: [u8], key_hash: u64) -> Option<u64> {
+    t.lookups = t.lookups + 1u64
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let ctrl_v = t.ctrl.view_of()
+    let mask = t.mask
+    let pos = key_hash & mask
+    let step: u64 = 0u64
+    while true {
+        t.total_probes = t.total_probes + 1u64
+        let grp = std.simd.u8x16.load(ctrl_v, pos)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let bit = m.trailing_zeros().to_u64()
+            let idx = (pos + bit) & mask
+            if t.slot_matches_key(t.slots[idx], key) {
+                return Option.Some(idx)
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            return Option.None
+        }
+        step = step + GROUP_WIDTH
+        pos = (pos + step) & mask
+    }
+    Option.None
+}
+
+@inline
+pub fn SlabArenaSwiss.get_write_resp(mut t: SlabArenaSwiss, key: [u8], key_hash: u64, mut out: std.bytes.Bytes) -> bool {
+    match t.find_counted(key, key_hash) {
+        .None => {
+            redblood.resp.write_null_bulk(mut out)
+            false
+        },
+        .Some(idx) => {
+            let sl = t.slots[idx]
+            let cls = slot_kind(sl)
+            let raw = slot_off(sl)
+            let (buf_v, off) = match cls {
+                0u64 => (t.s32.data.view_of(), raw * 32u64),
+                1u64 => (t.s64.data.view_of(), raw * 64u64),
+                2u64 => (t.s128.data.view_of(), raw * 128u64),
+                3u64 => (t.s256.data.view_of(), raw * 256u64),
+                _ => (t.overflow.view_of(), raw),
+            }
+            let rec = decode_record(buf_v, off)
+            redblood.resp.write_bulk(buf_v[rec.val_off..rec.val_off + rec.vlen], mut out)
+            true
+        },
+    }
+}
+
+fn SlabArenaSwiss.alloc_and_write(mut t: SlabArenaSwiss, key: [u8], val: [u8]) -> (u64, u32) {
+    let hdr = if key.len() < 128u64 && val.len() < 128u64 { 2u64 } else { 9u64 }
+    let need = hdr + key.len() + val.len()
+    let cls = slab_class_for(need)
+    if cls == 0u64 {
+        let bi = t.s32.alloc()
+        write_record_at(mut t.s32.data, bi.to_u64() * 32u64, key, val)
+        (0u64, bi)
+    } else if cls == 1u64 {
+        let bi = t.s64.alloc()
+        write_record_at(mut t.s64.data, bi.to_u64() * 64u64, key, val)
+        (1u64, bi)
+    } else if cls == 2u64 {
+        let bi = t.s128.alloc()
+        write_record_at(mut t.s128.data, bi.to_u64() * 128u64, key, val)
+        (2u64, bi)
+    } else if cls == 3u64 {
+        let bi = t.s256.alloc()
+        write_record_at(mut t.s256.data, bi.to_u64() * 256u64, key, val)
+        (3u64, bi)
+    } else {
+        let off = append_record(mut t.overflow, key, val)
+        (4u64, off)
+    }
+}
+
+fn SlabArenaSwiss.free_slot_storage(mut t: SlabArenaSwiss, sl: u64) {
+    let cls = slot_kind(sl)
+    let raw = slot_off(sl).to_u32()
+    if cls == 0u64 { t.s32.free(raw) }
+    else if cls == 1u64 { t.s64.free(raw) }
+    else if cls == 2u64 { t.s128.free(raw) }
+    else if cls == 3u64 { t.s256.free(raw) }
+}
+
+@overflow(wrap)
+fn SlabArenaSwiss.find_insert_slot(t: SlabArenaSwiss, key_hash: u64) -> u64 {
+    let ctrl_v = t.ctrl.view_of()
+    let mask = t.mask
+    let pos = key_hash & mask
+    let step: u64 = 0u64
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let del_vec = std.simd.u8x16.splat(CTRL_DELETED)
+    while true {
+        let grp = std.simd.u8x16.load(ctrl_v, pos)
+        let m = std.simd.boolx16.bitmask((grp == empty_vec) | (grp == del_vec))
+        if m != 0u32 {
+            return (pos + m.trailing_zeros().to_u64()) & mask
+        }
+        step = step + GROUP_WIDTH
+        pos = (pos + step) & mask
+    }
+    0u64
+}
+
+@overflow(wrap)
+fn SlabArenaSwiss.rehash(mut t: SlabArenaSwiss, new_cap: u64) {
+    let old_cap = t.mask + 1u64
+    let old_ctrl = std.mem.replace(mut t.ctrl, Vec.with_capacity<u8>(new_cap + GROUP_WIDTH))
+    let old_slots = std.mem.replace(mut t.slots, Vec.with_capacity<u64>(new_cap))
+    for _ in 0..new_cap + GROUP_WIDTH { t.ctrl.push(CTRL_EMPTY) }
+    for _ in 0..new_cap { t.slots.push(0u64) }
+    t.mask = new_cap - 1u64
+    let count: u64 = 0u64
+    for i in 0..old_cap {
+        if (old_ctrl[i] & 128u8) == 0u8 {
+            let sl = old_slots[i]
+            let kh = t.slot_key_hash(sl)
+            let dst = t.find_insert_slot(kh)
+            t.set_ctrl(dst, h2_tag(kh))
+            t.slots[dst] = sl
+            count = count + 1u64
+        }
+    }
+    t.len = count
+    t.growth_left = ((new_cap * 7u64) / 8u64) - count
+}
+
+@overflow(wrap)
+pub fn SlabArenaSwiss.set(mut t: SlabArenaSwiss, key: [u8], key_hash: u64, val: [u8], now_sec: u64) {
+    match t.find_counted(key, key_hash) {
+        .Some(idx) => {
+            let old_sl = t.slots[idx]
+            let old_cls = slot_kind(old_sl)
+            let hdr = if key.len() < 128u64 && val.len() < 128u64 { 2u64 } else { 9u64 }
+            let new_cls = slab_class_for(hdr + key.len() + val.len())
+            if old_cls == new_cls && old_cls < 4u64 {
+                // O(1) in-place overwrite right inside the existing slab block!
+                let raw = slot_off(old_sl)
+                if old_cls == 0u64 { write_record_at(mut t.s32.data, raw * 32u64, key, val) }
+                else if old_cls == 1u64 { write_record_at(mut t.s64.data, raw * 64u64, key, val) }
+                else if old_cls == 2u64 { write_record_at(mut t.s128.data, raw * 128u64, key, val) }
+                else { write_record_at(mut t.s256.data, raw * 256u64, key, val) }
+                t.slots[idx] = slot_with_lru(old_sl, now_sec)
+                return
+            }
+            t.free_slot_storage(old_sl)
+            let (cls, bi) = t.alloc_and_write(key, val)
+            t.slots[idx] = pack_slot(bi, cls, slot_has_expiry(old_sl), now_sec)
+        },
+        .None => {
+            if t.growth_left == 0u64 {
+                let cur_cap = t.mask + 1u64
+                let next_cap = if t.len * 2u64 <= (cur_cap * 7u64) / 8u64 { cur_cap } else { cur_cap << 1u64 }
+                t.rehash(next_cap)
+            }
+            let dst = t.find_insert_slot(key_hash)
+            let was_empty = t.ctrl[dst] == CTRL_EMPTY
+            let (cls, bi) = t.alloc_and_write(key, val)
+            t.set_ctrl(dst, h2_tag(key_hash))
+            t.slots[dst] = pack_slot(bi, cls, false, now_sec)
+            t.len = t.len + 1u64
+            if was_empty && t.growth_left > 0u64 {
+                t.growth_left = t.growth_left - 1u64
+            }
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn SlabArenaSwiss.del(mut t: SlabArenaSwiss, key: [u8], key_hash: u64) -> bool {
+    let .Some(idx) = t.find_counted(key, key_hash) else {
+        return false
+    }
+    t.free_slot_storage(t.slots[idx])
+    t.set_ctrl(idx, CTRL_DELETED)
+    t.slots[idx] = 0u64
+    t.len = t.len - 1u64
+    true
+}
+
+pub fn SlabArenaSwiss.stats(t: SlabArenaSwiss) -> TableStats {
+    let data_cap = t.s32.data.cap() + t.s64.data.cap() + t.s128.data.cap() + t.s256.data.cap() + t.overflow.cap()
+    let free_cap = (t.s32.free_list.cap() + t.s64.free_list.cap() + t.s128.free_list.cap() + t.s256.free_list.cap()) * 4u64
+    let total = t.ctrl.cap() + t.slots.cap() * 8u64 + data_cap + free_cap
+    let free_bytes = t.s32.free_list.len() * 32u64 + t.s64.free_list.len() * 64u64 + t.s128.free_list.len() * 128u64 + t.s256.free_list.len() * 256u64
+    TableStats {
+        len: t.len,
+        capacity: t.mask + 1u64,
+        arena_bytes: data_cap,
+        dead_bytes: free_bytes,
+        approx_total_bytes: total,
+        total_probes: t.total_probes,
+        lookups: t.lookups,
+        compactions: 0u64,
+    }
+}
+
+// ============================================================================
+// ARCHITECTURE 4: `Bucket14Table` (Exact 128-Byte Single-Cache-Line F14 Bucket!)
+// 16B ctrl (14 tags + 2 sentinels 0xFF) + 14 * 8B slots = 128 BYTES EXACTLY!
+// Fits in ONE Apple Silicon L2 cache line: saves a full DRAM fetch vs split ctrl/slots!
+// ============================================================================
+
+const CTRL_SENTINEL: u8 = 255u8 // 0xFF (never matches 0..127 tag, EMPTY 0x80, or DELETED 0xFE)
+const BUCKET14_SLOTS: u64 = 14u64
+
+@align(128)
+struct Bucket14 {
+    ctrl: [u8; 16],
+    slots: [u64; 14],
+}
+
+fn Bucket14.empty() -> Bucket14 {
+    Bucket14 {
+        ctrl: [
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY,
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY,
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY, CTRL_EMPTY,
+            CTRL_EMPTY, CTRL_EMPTY, CTRL_SENTINEL, CTRL_SENTINEL,
+        ],
+        slots: [
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        ],
+    }
+}
+
+pub struct Bucket14Table {
+    buckets: Vec<Bucket14>,
+    pub arena: Vec<u8>,
+    pub len: u64,
+    pub growth_left: u64,
+    pub bmask: u64,
+    pub dead_bytes: u64,
+    pub compactions: u64,
+    pub total_probes: u64,
+    pub lookups: u64,
+}
+
+pub fn Bucket14Table.new() -> Bucket14Table {
+    Bucket14Table.with_buckets(1u64)
+}
+
+pub fn Bucket14Table.with_buckets(min_buckets: u64) -> Bucket14Table {
+    let nb: u64 = 1u64
+    while nb < min_buckets {
+        nb = nb << 1u64
+    }
+    let buckets = Vec.with_capacity<Bucket14>(nb)
+    for _ in 0..nb {
+        buckets.push(Bucket14.empty())
+    }
+    Bucket14Table {
+        buckets: move buckets,
+        arena: Vec.with_capacity<u8>(256u64),
+        len: 0u64,
+        growth_left: nb * 12u64, // 12/14 = 85.7% F14 load factor (~10.67 B/key table overhead!)
+        bmask: nb - 1u64,
+        dead_bytes: 0u64,
+        compactions: 0u64,
+        total_probes: 0u64,
+        lookups: 0u64,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Bucket14Table.get_write_resp(t: Bucket14Table, key: [u8], key_hash: u64, mut out: std.bytes.Bytes) -> bool {
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let arena_v = t.arena.view_of()
+    let bview = t.buckets.view_of()
+    let klen = key.len()
+    let bmask = t.bmask
+    let bidx = (key_hash >> 4u64) & bmask
+    let step: u64 = 0u64
+
+    while true {
+        let grp = std.simd.u8x16.from_array(bview[bidx].ctrl)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let lane = m.trailing_zeros().to_u64()
+            let off = slot_off(bview[bidx].slots[lane])
+            let b0 = arena_v[off]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && fast_eq_arena(arena_v, off + 2u64, key) {
+                    let vlen = arena_v[off + 1u64].to_u64()
+                    let val_off = off + 2u64 + klen
+                    redblood.resp.write_bulk(arena_v[val_off..val_off + vlen], mut out)
+                    return true
+                }
+            } else {
+                let rec = decode_record_long(arena_v, off)
+                if rec.klen == klen && eq_long_arena(arena_v, rec.key_off, key) {
+                    redblood.resp.write_bulk(arena_v[rec.val_off..rec.val_off + rec.vlen], mut out)
+                    return true
+                }
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            redblood.resp.write_null_bulk(mut out)
+            return false
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & bmask
+    }
+    redblood.resp.write_null_bulk(mut out)
+    false
+}
+
+/// Software-pipelined 4-way interleaved GET on 128-byte single-cache-line Bucket14!
+@inline(never)
+@overflow(wrap)
+pub fn Bucket14Table.get4_pipelined_resp(
+    t: Bucket14Table,
+    k0: [u8], h0: u64,
+    k1: [u8], h1: u64,
+    k2: [u8], h2: u64,
+    k3: [u8], h3: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let arena_v = t.arena.view_of()
+    let bview = t.buckets.view_of()
+    let bmask = t.bmask
+
+    let b0i = (h0 >> 4u64) & bmask
+    let b1i = (h1 >> 4u64) & bmask
+    let b2i = (h2 >> 4u64) & bmask
+    let b3i = (h3 >> 4u64) & bmask
+
+    let g0 = std.simd.u8x16.from_array(bview[b0i].ctrl)
+    let g1 = std.simd.u8x16.from_array(bview[b1i].ctrl)
+    let g2 = std.simd.u8x16.from_array(bview[b2i].ctrl)
+    let g3 = std.simd.u8x16.from_array(bview[b3i].ctrl)
+
+    let m0 = std.simd.boolx16.bitmask(g0 == std.simd.u8x16.splat(h2_tag(h0)))
+    let m1 = std.simd.boolx16.bitmask(g1 == std.simd.u8x16.splat(h2_tag(h1)))
+    let m2 = std.simd.boolx16.bitmask(g2 == std.simd.u8x16.splat(h2_tag(h2)))
+    let m3 = std.simd.boolx16.bitmask(g3 == std.simd.u8x16.splat(h2_tag(h3)))
+
+    // Slots live in the SAME 128B cache line already fetched above — 0 extra DRAM misses!
+    let sl0 = if m0 != 0u32 { bview[b0i].slots[m0.trailing_zeros().to_u64()] } else { 18446744073709551615u64 }
+    let sl1 = if m1 != 0u32 { bview[b1i].slots[m1.trailing_zeros().to_u64()] } else { 18446744073709551615u64 }
+    let sl2 = if m2 != 0u32 { bview[b2i].slots[m2.trailing_zeros().to_u64()] } else { 18446744073709551615u64 }
+    let sl3 = if m3 != 0u32 { bview[b3i].slots[m3.trailing_zeros().to_u64()] } else { 18446744073709551615u64 }
+
+    let o0 = slot_off(sl0)
+    let o1 = slot_off(sl1)
+    let o2 = slot_off(sl2)
+    let o3 = slot_off(sl3)
+    let hb0 = if (sl0 >> 60u64) == 0u64 { arena_v[o0] } else { 255u8 }
+    let hb1 = if (sl1 >> 60u64) == 0u64 { arena_v[o1] } else { 255u8 }
+    let hb2 = if (sl2 >> 60u64) == 0u64 { arena_v[o2] } else { 255u8 }
+    let hb3 = if (sl3 >> 60u64) == 0u64 { arena_v[o3] } else { 255u8 }
+
+    let hits: u64 = 0u64
+    if hb0 < 128u8 && hb0.to_u64() == k0.len() && fast_eq_arena(arena_v, o0 + 2u64, k0) {
+        let vl = arena_v[o0 + 1u64].to_u64()
+        let vo = o0 + 2u64 + k0.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else if t.get_write_resp(k0, h0, mut out) { hits = hits + 1u64 }
+
+    if hb1 < 128u8 && hb1.to_u64() == k1.len() && fast_eq_arena(arena_v, o1 + 2u64, k1) {
+        let vl = arena_v[o1 + 1u64].to_u64()
+        let vo = o1 + 2u64 + k1.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else if t.get_write_resp(k1, h1, mut out) { hits = hits + 1u64 }
+
+    if hb2 < 128u8 && hb2.to_u64() == k2.len() && fast_eq_arena(arena_v, o2 + 2u64, k2) {
+        let vl = arena_v[o2 + 1u64].to_u64()
+        let vo = o2 + 2u64 + k2.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else if t.get_write_resp(k2, h2, mut out) { hits = hits + 1u64 }
+
+    if hb3 < 128u8 && hb3.to_u64() == k3.len() && fast_eq_arena(arena_v, o3 + 2u64, k3) {
+        let vl = arena_v[o3 + 1u64].to_u64()
+        let vo = o3 + 2u64 + k3.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else if t.get_write_resp(k3, h3, mut out) { hits = hits + 1u64 }
+
+    hits
+}
+
+@overflow(wrap)
+fn Bucket14Table.find_insert_slot(t: Bucket14Table, key_hash: u64) -> (u64, u64) {
+    let bmask = t.bmask
+    let bidx = (key_hash >> 4u64) & bmask
+    let step: u64 = 0u64
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let del_vec = std.simd.u8x16.splat(CTRL_DELETED)
+    let bview = t.buckets.view_of()
+    while true {
+        let grp = std.simd.u8x16.from_array(bview[bidx].ctrl)
+        let m = std.simd.boolx16.bitmask((grp == empty_vec) | (grp == del_vec))
+        if m != 0u32 {
+            return (bidx, m.trailing_zeros().to_u64())
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & bmask
+    }
+    (0u64, 0u64)
+}
+
+@overflow(wrap)
+fn Bucket14Table.rehash(mut t: Bucket14Table, new_nb: u64) {
+    let old_nb = t.bmask + 1u64
+    let old_buckets = std.mem.replace(mut t.buckets, Vec.with_capacity<Bucket14>(new_nb))
+    for _ in 0..new_nb {
+        t.buckets.push(Bucket14.empty())
+    }
+    t.bmask = new_nb - 1u64
+    let arena_v = t.arena.view_of()
+    let count: u64 = 0u64
+    for bi in 0..old_nb {
+        for lane in 0..BUCKET14_SLOTS {
+            let c = old_buckets[bi].ctrl[lane]
+            if (c & 128u8) == 0u8 {
+                let sl = old_buckets[bi].slots[lane]
+                let off = slot_off(sl)
+                let rec = decode_record(arena_v, off)
+                let kh = redblood.compact.hash_key_bytes(arena_v[rec.key_off..rec.val_off])
+                let (db, dl) = t.find_insert_slot(kh)
+                t.buckets[db].ctrl[dl] = h2_tag(kh)
+                t.buckets[db].slots[dl] = sl
+                count = count + 1u64
+            }
+        }
+    }
+    t.len = count
+    t.growth_left = new_nb * 12u64 - count
+}
+
+@overflow(wrap)
+pub fn Bucket14Table.set(mut t: Bucket14Table, key: [u8], key_hash: u64, val: [u8], now_sec: u64) {
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let klen = key.len()
+    let nv = val.len()
+    let bmask = t.bmask
+    let bidx = (key_hash >> 4u64) & bmask
+    let step: u64 = 0u64
+
+    while true {
+        let grp = std.simd.u8x16.from_array(t.buckets[bidx].ctrl)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let lane = m.trailing_zeros().to_u64()
+            let sl = t.buckets[bidx].slots[lane]
+            let off = slot_off(sl)
+            let arena_v = t.arena.view_of()
+            let b0 = arena_v[off]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && fast_eq_arena(arena_v, off + 2u64, key) {
+                    let old_vlen = arena_v[off + 1u64].to_u64()
+                    if nv <= old_vlen {
+                        if nv != old_vlen {
+                            t.arena[off + 1u64] = nv.to_u8()
+                            t.dead_bytes = t.dead_bytes + (old_vlen - nv)
+                        }
+                        if nv > 0u64 {
+                            t.arena.copy_from_slice(off + 2u64 + klen, val, 0u64, nv)
+                        }
+                        let new_sl = slot_with_lru(sl, now_sec)
+                        if new_sl != sl { t.buckets[bidx].slots[lane] = new_sl }
+                        return
+                    }
+                    t.dead_bytes = t.dead_bytes + 2u64 + klen + old_vlen
+                    let new_off = append_record(mut t.arena, key, val)
+                    t.buckets[bidx].slots[lane] = pack_slot(new_off, KIND_ARENA_STR, slot_has_expiry(sl), now_sec)
+                    return
+                }
+            } else {
+                let rec = decode_record_long(arena_v, off)
+                if rec.klen == klen && eq_long_arena(arena_v, rec.key_off, key) {
+                    let (in_place, shrunk) = try_overwrite_in_place(mut t.arena, off, rec, val)
+                    if in_place {
+                        t.dead_bytes = t.dead_bytes + shrunk
+                        let new_sl = slot_with_lru(sl, now_sec)
+                        if new_sl != sl { t.buckets[bidx].slots[lane] = new_sl }
+                        return
+                    }
+                    t.dead_bytes = t.dead_bytes + rec.total_len
+                    let new_off = append_record(mut t.arena, key, val)
+                    t.buckets[bidx].slots[lane] = pack_slot(new_off, KIND_ARENA_STR, slot_has_expiry(sl), now_sec)
+                    return
+                }
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            break
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & bmask
+    }
+
+    if t.growth_left == 0u64 {
+        t.rehash((t.bmask + 1u64) << 1u64)
+    }
+    let (db, dl) = t.find_insert_slot(key_hash)
+    let was_empty = t.buckets[db].ctrl[dl] == CTRL_EMPTY
+    let off = append_record(mut t.arena, key, val)
+    t.buckets[db].ctrl[dl] = tag
+    t.buckets[db].slots[dl] = pack_slot(off, KIND_ARENA_STR, false, now_sec)
+    t.len = t.len + 1u64
+    if was_empty && t.growth_left > 0u64 {
+        t.growth_left = t.growth_left - 1u64
+    }
+}
+
+pub fn Bucket14Table.stats(t: Bucket14Table) -> TableStats {
+    let total = t.buckets.cap() * 128u64 + t.arena.cap()
+    TableStats {
+        len: t.len,
+        capacity: (t.bmask + 1u64) * BUCKET14_SLOTS,
+        arena_bytes: t.arena.len(),
+        dead_bytes: t.dead_bytes,
+        approx_total_bytes: total,
+        total_probes: t.total_probes,
+        lookups: t.lookups,
+        compactions: t.compactions,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Bucket14Table.slot_at(t: Bucket14Table, idx: u64) -> u64 {
+    t.buckets[idx >> 4u64].slots[idx & 15u64]
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Bucket14Table.set_slot_at(mut t: Bucket14Table, idx: u64, val: u64) {
+    t.buckets[idx >> 4u64].slots[idx & 15u64] = val
+}
+
+@inline(always)
+pub fn Bucket14Table.num_buckets(t: Bucket14Table) -> u64 {
+    t.bmask + 1u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Bucket14Table.is_occupied(t: Bucket14Table, bi: u64, lane: u64) -> bool {
+    (t.buckets[bi].ctrl[lane] & 128u8) == 0u8
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Bucket14Table.find_slot(t: Bucket14Table, key: [u8], key_hash: u64) -> Option<u64> {
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let arena_v = t.arena.view_of()
+    let bview = t.buckets.view_of()
+    let klen = key.len()
+    let bmask = t.bmask
+    let bidx = (key_hash >> 4u64) & bmask
+    let step: u64 = 0u64
+
+    while true {
+        let grp = std.simd.u8x16.from_array(bview[bidx].ctrl)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let lane = m.trailing_zeros().to_u64()
+            let off = slot_off(bview[bidx].slots[lane])
+            let b0 = arena_v[off]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && fast_eq_arena(arena_v, off + 2u64, key) {
+                    return Option.Some((bidx << 4u64) | lane)
+                }
+            } else {
+                let rec = decode_record_long(arena_v, off)
+                if rec.klen == klen && eq_long_arena(arena_v, rec.key_off, key) {
+                    return Option.Some((bidx << 4u64) | lane)
+                }
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            return Option.None
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & bmask
+    }
+    Option.None
+}
+
+/// Fused single-pass GET + RESP2 bulk write on 128B single-cache-line Bucket14!
+/// Returns `(status, idx)`: 0 = miss, 1 = hit & RESP2 written, 2 = hit with active expiry.
+@inline(always)
+@overflow(wrap)
+pub fn Bucket14Table.fast_get_resp(
+    mut t: Bucket14Table,
+    key: [u8],
+    key_hash: u64,
+    flags: u8,
+    now_sec: u64,
+    mut out: std.bytes.Bytes,
+) -> (u8, u64) {
+    let has_exp = (flags & GET_FLAG_HAS_EXP) != 0u8
+    let update_lru = (flags & GET_FLAG_UPDATE_LRU) != 0u8
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let arena_v = t.arena.view_of()
+    let bview = t.buckets.view_of()
+    let klen = key.len()
+    let bmask = t.bmask
+    let bidx = (key_hash >> 4u64) & bmask
+    let step: u64 = 0u64
+
+    while true {
+        let grp = std.simd.u8x16.from_array(bview[bidx].ctrl)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let lane = m.trailing_zeros().to_u64()
+            let sl = bview[bidx].slots[lane]
+            let off = slot_off(sl)
+            let b0 = arena_v[off]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && fast_eq_arena(arena_v, off + 2u64, key) {
+                    let idx = (bidx << 4u64) | lane
+                    if has_exp && slot_has_expiry(sl) {
+                        return (2u8, idx)
+                    }
+                    let vlen = arena_v[off + 1u64].to_u64()
+                    let val_off = off + 2u64 + klen
+                    if slot_kind(sl) == KIND_ARENA_INT {
+                        write_int_slot_resp(arena_v, val_off, mut out)
+                    } else {
+                        redblood.resp.write_bulk(arena_v[val_off..val_off + vlen], mut out)
+                    }
+                    if update_lru {
+                        let new_sl = slot_with_lru(sl, now_sec)
+                        if new_sl != sl {
+                            t.buckets[bidx].slots[lane] = new_sl
+                        }
+                    }
+                    return (1u8, idx)
+                }
+            } else {
+                let rec = decode_record_long(arena_v, off)
+                if rec.klen == klen && eq_long_arena(arena_v, rec.key_off, key) {
+                    let idx = (bidx << 4u64) | lane
+                    if has_exp && slot_has_expiry(sl) {
+                        return (2u8, idx)
+                    }
+                    if slot_kind(sl) == KIND_ARENA_INT {
+                        write_int_slot_resp(arena_v, rec.val_off, mut out)
+                    } else {
+                        redblood.resp.write_bulk(arena_v[rec.val_off..rec.val_off + rec.vlen], mut out)
+                    }
+                    if update_lru {
+                        let new_sl = slot_with_lru(sl, now_sec)
+                        if new_sl != sl {
+                            t.buckets[bidx].slots[lane] = new_sl
+                        }
+                    }
+                    return (1u8, idx)
+                }
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            return (0u8, 0u64)
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & bmask
+    }
+    (0u8, 0u64)
+}
+
+/// Software-pipelined 4-way interleaved GET on 128B Bucket14 returning reply offsets for exact scatter!
+@inline(never)
+@overflow(wrap)
+pub fn Bucket14Table.get4_pipelined_offsets(
+    mut t: Bucket14Table,
+    k0: [u8], h0: u64,
+    k1: [u8], h1: u64,
+    k2: [u8], h2: u64,
+    k3: [u8], h3: u64,
+    mut out: std.bytes.Bytes,
+) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+    let arena_v = t.arena.view_of()
+    let bview = t.buckets.view_of()
+    let bmask = t.bmask
+
+    let b0i = (h0 >> 4u64) & bmask
+    let b1i = (h1 >> 4u64) & bmask
+    let b2i = (h2 >> 4u64) & bmask
+    let b3i = (h3 >> 4u64) & bmask
+
+    let g0 = std.simd.u8x16.from_array(bview[b0i].ctrl)
+    let g1 = std.simd.u8x16.from_array(bview[b1i].ctrl)
+    let g2 = std.simd.u8x16.from_array(bview[b2i].ctrl)
+    let g3 = std.simd.u8x16.from_array(bview[b3i].ctrl)
+
+    let m0 = std.simd.boolx16.bitmask(g0 == std.simd.u8x16.splat(h2_tag(h0)))
+    let m1 = std.simd.boolx16.bitmask(g1 == std.simd.u8x16.splat(h2_tag(h1)))
+    let m2 = std.simd.boolx16.bitmask(g2 == std.simd.u8x16.splat(h2_tag(h2)))
+    let m3 = std.simd.boolx16.bitmask(g3 == std.simd.u8x16.splat(h2_tag(h3)))
+
+    let sl0 = if m0 != 0u32 { bview[b0i].slots[m0.trailing_zeros().to_u64()] } else { 18446744073709551615u64 }
+    let sl1 = if m1 != 0u32 { bview[b1i].slots[m1.trailing_zeros().to_u64()] } else { 18446744073709551615u64 }
+    let sl2 = if m2 != 0u32 { bview[b2i].slots[m2.trailing_zeros().to_u64()] } else { 18446744073709551615u64 }
+    let sl3 = if m3 != 0u32 { bview[b3i].slots[m3.trailing_zeros().to_u64()] } else { 18446744073709551615u64 }
+
+    let o0 = slot_off(sl0)
+    let o1 = slot_off(sl1)
+    let o2 = slot_off(sl2)
+    let o3 = slot_off(sl3)
+    let hb0 = if (sl0 >> 60u64) == 0u64 { arena_v[o0] } else { 255u8 }
+    let hb1 = if (sl1 >> 60u64) == 0u64 { arena_v[o1] } else { 255u8 }
+    let hb2 = if (sl2 >> 60u64) == 0u64 { arena_v[o2] } else { 255u8 }
+    let hb3 = if (sl3 >> 60u64) == 0u64 { arena_v[o3] } else { 255u8 }
+
+    let hits: u64 = 0u64
+
+    let r0s = out.len()
+    if hb0 < 128u8 && hb0.to_u64() == k0.len() && fast_eq_arena(arena_v, o0 + 2u64, k0) {
+        let vl = arena_v[o0 + 1u64].to_u64()
+        let vo = o0 + 2u64 + k0.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else {
+        let (st0, _) = t.fast_get_resp(k0, h0, 0u8, 0u64, mut out)
+        if st0 == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+    }
+    let r0l = out.len() - r0s
+
+    let r1s = out.len()
+    if hb1 < 128u8 && hb1.to_u64() == k1.len() && fast_eq_arena(arena_v, o1 + 2u64, k1) {
+        let vl = arena_v[o1 + 1u64].to_u64()
+        let vo = o1 + 2u64 + k1.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else {
+        let (st1, _) = t.fast_get_resp(k1, h1, 0u8, 0u64, mut out)
+        if st1 == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+    }
+    let r1l = out.len() - r1s
+
+    let r2s = out.len()
+    if hb2 < 128u8 && hb2.to_u64() == k2.len() && fast_eq_arena(arena_v, o2 + 2u64, k2) {
+        let vl = arena_v[o2 + 1u64].to_u64()
+        let vo = o2 + 2u64 + k2.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else {
+        let (st2, _) = t.fast_get_resp(k2, h2, 0u8, 0u64, mut out)
+        if st2 == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+    }
+    let r2l = out.len() - r2s
+
+    let r3s = out.len()
+    if hb3 < 128u8 && hb3.to_u64() == k3.len() && fast_eq_arena(arena_v, o3 + 2u64, k3) {
+        let vl = arena_v[o3 + 1u64].to_u64()
+        let vo = o3 + 2u64 + k3.len()
+        redblood.resp.write_bulk(arena_v[vo..vo + vl], mut out)
+        hits = hits + 1u64
+    } else {
+        let (st3, _) = t.fast_get_resp(k3, h3, 0u8, 0u64, mut out)
+        if st3 == 1u8 { hits = hits + 1u64 } else { redblood.resp.write_null_bulk(mut out) }
+    }
+    let r3l = out.len() - r3s
+
+    (hits, r0s, r0l, r1s, r1l, r2s, r2l, r3s, r3l)
+}
+
+pub fn Bucket14Table.compact_arena(mut t: Bucket14Table) {
+    let old_arena = std.mem.replace(mut t.arena, Vec.with_capacity<u8>(t.arena.len() - t.dead_bytes + 256u64))
+    let old_v = old_arena.view_of()
+    let nb = t.bmask + 1u64
+    for bi in 0..nb {
+        for lane in 0..BUCKET14_SLOTS {
+            if (t.buckets[bi].ctrl[lane] & 128u8) == 0u8 {
+                let sl = t.buckets[bi].slots[lane]
+                let off = slot_off(sl)
+                let rec = decode_record(old_v, off)
+                let new_off = t.arena.len().to_u32()
+                t.arena.push_bytes(old_v[off..off + rec.total_len])
+                let keep_meta = sl & (MASK_32 ^ 18446744073709551615u64)
+                t.buckets[bi].slots[lane] = keep_meta | new_off.to_u64()
+            }
+        }
+    }
+    t.dead_bytes = 0u64
+    t.compactions = t.compactions + 1u64
+}
+
+@overflow(wrap)
+pub fn Bucket14Table.set_str_accounting(mut t: Bucket14Table, key: [u8], key_hash: u64, val: [u8], has_expiry: bool, now_sec: u64) -> (u64, u64, bool) {
+    let klen = key.len()
+    let nv = val.len()
+    let hdr_new = if klen < 128u64 && nv < 128u64 { 2u64 } else { 9u64 }
+    let new_b = hdr_new + klen + nv + 16u64
+    let tag = h2_tag(key_hash)
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let bmask = t.bmask
+    let bidx = (key_hash >> 4u64) & bmask
+    let step: u64 = 0u64
+
+    while true {
+        let grp = std.simd.u8x16.from_array(t.buckets[bidx].ctrl)
+        let m = std.simd.boolx16.bitmask(grp == tag_vec)
+        while m != 0u32 {
+            let lane = m.trailing_zeros().to_u64()
+            let sl = t.buckets[bidx].slots[lane]
+            let off = slot_off(sl)
+            let arena_v = t.arena.view_of()
+            let b0 = arena_v[off]
+            if b0 < 128u8 {
+                if b0.to_u64() == klen && fast_eq_arena(arena_v, off + 2u64, key) {
+                    let had_exp = slot_has_expiry(sl)
+                    let old_vlen = arena_v[off + 1u64].to_u64()
+                    let old_total = 2u64 + klen + old_vlen
+                    let old_b = old_total + 16u64
+                    if nv <= old_vlen {
+                        if nv != old_vlen {
+                            t.arena[off + 1u64] = nv.to_u8()
+                            t.dead_bytes = t.dead_bytes + (old_vlen - nv)
+                        }
+                        if nv > 0u64 {
+                            t.arena.copy_from_slice(off + 2u64 + klen, val, 0u64, nv)
+                        }
+                        let new_sl = pack_slot(off.to_u32(), KIND_ARENA_STR, has_expiry, now_sec)
+                        if new_sl != sl { t.buckets[bidx].slots[lane] = new_sl }
+                        return (old_b, 2u64 + klen + nv + 16u64, had_exp)
+                    }
+                    t.dead_bytes = t.dead_bytes + old_total
+                    let new_off = append_record(mut t.arena, key, val)
+                    t.buckets[bidx].slots[lane] = pack_slot(new_off, KIND_ARENA_STR, has_expiry, now_sec)
+                    if t.dead_bytes > 65536u64 && t.dead_bytes * 2u64 > t.arena.len() {
+                        t.compact_arena()
+                    }
+                    return (old_b, new_b, had_exp)
+                }
+            } else {
+                let rec = decode_record_long(arena_v, off)
+                if rec.klen == klen && eq_long_arena(arena_v, rec.key_off, key) {
+                    let had_exp = slot_has_expiry(sl)
+                    let old_b = rec.total_len + 16u64
+                    let (in_place, shrunk) = try_overwrite_in_place(mut t.arena, off, rec, val)
+                    if in_place {
+                        t.dead_bytes = t.dead_bytes + shrunk
+                        let new_sl = pack_slot(off.to_u32(), KIND_ARENA_STR, has_expiry, now_sec)
+                        if new_sl != sl { t.buckets[bidx].slots[lane] = new_sl }
+                        return (old_b, rec.hdr_len + rec.klen + nv + 16u64, had_exp)
+                    }
+                    t.dead_bytes = t.dead_bytes + rec.total_len
+                    let new_off = append_record(mut t.arena, key, val)
+                    t.buckets[bidx].slots[lane] = pack_slot(new_off, KIND_ARENA_STR, has_expiry, now_sec)
+                    if t.dead_bytes > 65536u64 && t.dead_bytes * 2u64 > t.arena.len() {
+                        t.compact_arena()
+                    }
+                    return (old_b, new_b, had_exp)
+                }
+            }
+            m = m & (m - 1u32)
+        }
+        if std.simd.boolx16.bitmask(grp == empty_vec) != 0u32 {
+            break
+        }
+        step = step + 1u64
+        bidx = (bidx + step) & bmask
+    }
+
+    if t.growth_left == 0u64 {
+        let cur_nb = t.bmask + 1u64
+        let next_nb = if t.len * 2u64 <= cur_nb * 12u64 { cur_nb } else { cur_nb << 1u64 }
+        t.rehash(next_nb)
+    }
+    let (db, dl) = t.find_insert_slot(key_hash)
+    let was_empty = t.buckets[db].ctrl[dl] == CTRL_EMPTY
+    let off = append_record(mut t.arena, key, val)
+    t.buckets[db].ctrl[dl] = tag
+    t.buckets[db].slots[dl] = pack_slot(off, KIND_ARENA_STR, has_expiry, now_sec)
+    t.len = t.len + 1u64
+    if was_empty && t.growth_left > 0u64 {
+        t.growth_left = t.growth_left - 1u64
+    }
+    (0u64, new_b, false)
+}
+
+@overflow(wrap)
+pub fn Bucket14Table.set_int_accounting(mut t: Bucket14Table, key: [u8], key_hash: u64, val: i64, has_expiry: bool, now_sec: u64) -> (u64, u64, bool) {
+    match t.find_slot(key, key_hash) {
+        .Some(idx) => {
+            let bi = idx >> 4u64
+            let lane = idx & 15u64
+            let sl = t.buckets[bi].slots[lane]
+            let had_exp = slot_has_expiry(sl)
+            let off = slot_off(sl)
+            let rec = decode_record(t.arena.view_of(), off)
+            let old_b = rec.total_len + 16u64
+            if slot_kind(sl) == KIND_ARENA_INT {
+                write_i64_le_mut(mut t.arena, rec.val_off, val)
+                t.buckets[bi].slots[lane] = pack_slot(off.to_u32(), KIND_ARENA_INT, has_expiry, now_sec)
+                return (old_b, old_b, had_exp)
+            }
+            if rec.vlen >= 8u64 {
+                if rec.hdr_len == 2u64 {
+                    t.arena[off + 1u64] = 8u8
+                } else {
+                    write_u32_le_mut(mut t.arena, off + 5u64, 8u32)
+                }
+                write_i64_le_mut(mut t.arena, rec.val_off, val)
+                t.dead_bytes = t.dead_bytes + (rec.vlen - 8u64)
+                t.buckets[bi].slots[lane] = pack_slot(off.to_u32(), KIND_ARENA_INT, has_expiry, now_sec)
+                return (old_b, rec.hdr_len + rec.klen + 8u64 + 16u64, had_exp)
+            }
+            t.dead_bytes = t.dead_bytes + rec.total_len
+            let new_off = append_int_record(mut t.arena, key, val)
+            t.buckets[bi].slots[lane] = pack_slot(new_off, KIND_ARENA_INT, has_expiry, now_sec)
+            let new_b = (if key.len() < 128u64 { 2u64 } else { 9u64 }) + key.len() + 8u64 + 16u64
+            if t.dead_bytes > 65536u64 && t.dead_bytes * 2u64 > t.arena.len() {
+                t.compact_arena()
+            }
+            (old_b, new_b, had_exp)
+        },
+        .None => {
+            if t.growth_left == 0u64 {
+                let cur_nb = t.bmask + 1u64
+                let next_nb = if t.len * 2u64 <= cur_nb * 12u64 { cur_nb } else { cur_nb << 1u64 }
+                t.rehash(next_nb)
+            }
+            let (db, dl) = t.find_insert_slot(key_hash)
+            let was_empty = t.buckets[db].ctrl[dl] == CTRL_EMPTY
+            let off = append_int_record(mut t.arena, key, val)
+            t.buckets[db].ctrl[dl] = h2_tag(key_hash)
+            t.buckets[db].slots[dl] = pack_slot(off, KIND_ARENA_INT, has_expiry, now_sec)
+            t.len = t.len + 1u64
+            if was_empty && t.growth_left > 0u64 {
+                t.growth_left = t.growth_left - 1u64
+            }
+            let new_b = (if key.len() < 128u64 { 2u64 } else { 9u64 }) + key.len() + 8u64 + 16u64
+            (0u64, new_b, false)
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn Bucket14Table.del_accounting(mut t: Bucket14Table, key: [u8], key_hash: u64) -> Option<(u64, bool)> {
+    let .Some(idx) = t.find_slot(key, key_hash) else {
+        return Option.None
+    }
+    let bi = idx >> 4u64
+    let lane = idx & 15u64
+    let sl = t.buckets[bi].slots[lane]
+    let had_exp = slot_has_expiry(sl)
+    let off = slot_off(sl)
+    let rec = decode_record(t.arena.view_of(), off)
+    let old_b = rec.total_len + 16u64
+    t.dead_bytes = t.dead_bytes + rec.total_len
+    t.buckets[bi].ctrl[lane] = CTRL_DELETED
+    t.buckets[bi].slots[lane] = 0u64
+    t.len = t.len - 1u64
+    if t.dead_bytes > 65536u64 && t.dead_bytes * 2u64 > t.arena.len() {
+        t.compact_arena()
+    }
+    Option.Some((old_b, had_exp))
+}
+
+@inline
+@overflow(wrap)
+pub fn Bucket14Table.write_slot_resp(t: Bucket14Table, idx: u64, mut out: std.bytes.Bytes) {
+    let sl = t.slot_at(idx)
+    let arena_v = t.arena.view_of()
+    let rec = decode_record(arena_v, slot_off(sl))
+    if slot_kind(sl) == KIND_ARENA_INT {
+        write_int_slot_resp(arena_v, rec.val_off, mut out)
+    } else {
+        redblood.resp.write_bulk(arena_v[rec.val_off..rec.val_off + rec.vlen], mut out)
+    }
+}
+
+pub fn Bucket14Table.slot_val_to_vec(t: Bucket14Table, idx: u64) -> Vec<u8> {
+    let sl = t.slot_at(idx)
+    let arena_v = t.arena.view_of()
+    let rec = decode_record(arena_v, slot_off(sl))
+    if slot_kind(sl) == KIND_ARENA_INT {
+        let n = read_i64_le_slice(arena_v, rec.val_off)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        tmp
+    } else {
+        arena_v[rec.val_off..rec.val_off + rec.vlen].to_vec()
+    }
+}
+
+pub fn Bucket14Table.slot_key_to_vec(t: Bucket14Table, idx: u64) -> Vec<u8> {
+    let arena_v = t.arena.view_of()
+    let rec = decode_record(arena_v, slot_off(t.slot_at(idx)))
+    arena_v[rec.key_off..rec.val_off].to_vec()
+}
+
+pub fn Bucket14Table.slot_val_len(t: Bucket14Table, idx: u64) -> u64 {
+    let sl = t.slot_at(idx)
+    let arena_v = t.arena.view_of()
+    let rec = decode_record(arena_v, slot_off(sl))
+    if slot_kind(sl) == KIND_ARENA_INT {
+        let n = read_i64_le_slice(arena_v, rec.val_off)
+        let tmp = Vec.with_capacity<u8>(24u64)
+        tmp.push_i64(n)
+        tmp.len()
+    } else {
+        rec.vlen
+    }
+}
+
+@inline
+pub fn Bucket14Table.slot_approx_bytes(t: Bucket14Table, idx: u64) -> u64 {
+    let rec = decode_record(t.arena.view_of(), slot_off(t.slot_at(idx)))
+    rec.total_len + 16u64
+}
+
+@inline
+pub fn Bucket14Table.slot_as_int(t: Bucket14Table, idx: u64) -> Option<i64> {
+    let sl = t.slot_at(idx)
+    if slot_kind(sl) != KIND_ARENA_INT { return Option.None }
+    let arena_v = t.arena.view_of()
+    let rec = decode_record(arena_v, slot_off(sl))
+    Option.Some(read_i64_le_slice(arena_v, rec.val_off))
+}
+
+@inline
+@overflow(wrap)
+pub fn Bucket14Table.update_int_slot(mut t: Bucket14Table, idx: u64, next: i64, now_sec: u64) {
+    let sl = t.slot_at(idx)
+    let rec = decode_record(t.arena.view_of(), slot_off(sl))
+    write_i64_le_mut(mut t.arena, rec.val_off, next)
+    let new_sl = slot_with_lru(sl, now_sec)
+    if new_sl != sl { t.set_slot_at(idx, new_sl) }
+}
+
+@overflow(wrap)
+pub fn Bucket14Table.sample_lru_victim(t: Bucket14Table, cursor: u64, now_sec: u64) -> Option<(Vec<u8>, u64)> {
+    if t.len == 0u64 { return Option.None }
+    let nb = t.bmask + 1u64
+    let bi = cursor & t.bmask
+    let checked: u64 = 0u64
+    let sampled: u64 = 0u64
+    let best_idx: u64 = 0u64
+    let best_idle: u64 = 0u64
+    let has_best = false
+    while checked < nb && sampled < 16u64 {
+        for lane in 0..BUCKET14_SLOTS {
+            if (t.buckets[bi].ctrl[lane] & 128u8) == 0u8 {
+                let idle = slot_idle_sec(t.buckets[bi].slots[lane], now_sec)
+                if !has_best || idle >= best_idle {
+                    best_idle = idle
+                    best_idx = (bi << 4u64) | lane
+                    has_best = true
+                }
+                sampled = sampled + 1u64
+            }
+        }
+        bi = (bi + 1u64) & t.bmask
+        checked = checked + 1u64
+    }
+    if has_best { Option.Some((t.slot_key_to_vec(best_idx), bi)) } else { Option.None }
+}
+
+pub fn Bucket14Table.clear(mut t: Bucket14Table) {
+    let nb = t.bmask + 1u64
+    for bi in 0..nb {
+        t.buckets[bi] = Bucket14.empty()
+    }
+    t.arena.clear()
+    t.len = 0u64
+    t.growth_left = nb * 12u64
+    t.dead_bytes = 0u64
+}

@@ -1,0 +1,686 @@
+namespace redblood.resp
+
+/// A RESP2 protocol value (binary-safe for Bulk strings).
+@derive(std.Eq)
+pub enum Value {
+    Simple(str),
+    Error(str),
+    Integer(i64),
+    Bulk(Vec<u8>),
+    NullBulk,
+    Array(Vec<Value>),
+    NullArray,
+}
+
+/// Zero-copy byte range `[start, end)` inside an input receive buffer.
+@derive(Copy, std.Eq)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Fast-path command opcodes recognized directly by the single-pass parser.
+pub const OP_GENERIC: u8 = 0u8
+pub const OP_PING: u8 = 1u8
+pub const OP_GET: u8 = 2u8
+pub const OP_SET3: u8 = 3u8
+pub const OP_INCR: u8 = 4u8
+
+/// Zero-copy fast parse outcome for hot RESP2 commands (`PING`, `GET`, `SET k v`, `INCR`).
+/// Avoids touching `Vec<Span>` completely on the 99% hot path!
+pub enum FastParseResult {
+    /// Recognized hot command with direct byte ranges inside `buf`.
+    Fast {
+        op: u8,
+        consumed: u64,
+        k_start: u64,
+        k_end: u64,
+        v_start: u64,
+        v_end: u64,
+    },
+    /// General RESP2 command parsed into caller's `spans`.
+    GenericResp { consumed: u64 },
+    /// Inline command parsed into caller's `spans`.
+    GenericInline { consumed: u64 },
+    /// Need more bytes.
+    Incomplete,
+    /// Protocol error.
+    Invalid { msg: str },
+}
+
+/// Zero-copy command parse result (populates caller's reusable `Vec<Span>`).
+pub enum CmdParseResult {
+    /// Complete RESP2 array command: `consumed` bytes, zero allocations, raw wire slice is valid RESP2.
+    CompleteResp { consumed: u64 },
+    /// Complete inline command: `consumed` bytes (may need RESP2 encoding for AOF).
+    CompleteInline { consumed: u64 },
+    /// Need more bytes from socket.
+    Incomplete,
+    /// Protocol error.
+    Invalid { msg: str },
+}
+
+const MAX_BULK_LEN: u64 = 536870912u64 // 512 MiB
+const MAX_ARRAY_LEN: u64 = 1048576u64  // 1M elements
+
+/// Return the uppercase ASCII first byte of `a` (or 0 if empty) for O(1) command dispatch.
+@inline
+pub fn first_upper_byte(a: [u8]) -> u8 {
+    if a.len() == 0u64 {
+        return 0u8
+    }
+    let ch = a[0]
+    if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+}
+
+/// Ultra-fast 3-byte ASCII case-insensitive match (e.g. GET, SET, DEL).
+@inline
+pub fn eq3_upper(a: [u8], c0: u8, c1: u8, c2: u8) -> bool {
+    if a.len() != 3u64 { return false }
+    let b0 = a[0]
+    let b1 = a[1]
+    let b2 = a[2]
+    let u0 = if b0 >= 97u8 && b0 <= 122u8 { b0 - 32u8 } else { b0 }
+    let u1 = if b1 >= 97u8 && b1 <= 122u8 { b1 - 32u8 } else { b1 }
+    let u2 = if b2 >= 97u8 && b2 <= 122u8 { b2 - 32u8 } else { b2 }
+    u0 == c0 && u1 == c1 && u2 == c2
+}
+
+/// Ultra-fast 4-byte ASCII case-insensitive match (e.g. PING, INCR, DECR, HGET, MGET).
+@inline
+pub fn eq4_upper(a: [u8], c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    if a.len() != 4u64 { return false }
+    let b0 = a[0]
+    let b1 = a[1]
+    let b2 = a[2]
+    let b3 = a[3]
+    let u0 = if b0 >= 97u8 && b0 <= 122u8 { b0 - 32u8 } else { b0 }
+    let u1 = if b1 >= 97u8 && b1 <= 122u8 { b1 - 32u8 } else { b1 }
+    let u2 = if b2 >= 97u8 && b2 <= 122u8 { b2 - 32u8 } else { b2 }
+    let u3 = if b3 >= 97u8 && b3 <= 122u8 { b3 - 32u8 } else { b3 }
+    u0 == c0 && u1 == c1 && u2 == c2 && u3 == c3
+}
+
+/// Case-insensitive comparison of a byte slice against an uppercase ASCII string.
+@inline
+pub fn ascii_upper_eq(a: [u8], upper: str) -> bool {
+    let ub: [u8] = upper
+    if a.len() != ub.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ch = a[i]
+        let up = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+        if up != ub[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// SIMD-accelerated search for `\n` starting at `start`.
+@inline
+fn find_lf(buf: [u8], start: u64) -> Option<u64> {
+    let n = buf.len()
+    if start >= n {
+        return Option.None
+    }
+    let lf = std.bytes.find_byte(buf, start, n, 10u8)
+    if lf == n { Option.None } else { Option.Some(lf) }
+}
+
+/// Single-pass inline parser for `<non-neg-int>\r\n` starting at `start`.
+/// Returns `(value, next_pos_after_crlf)` or `.None` if incomplete, or flags invalid.
+/// Result encoding: `(status, val, next_pos)` where status: 0 = ok, 1 = incomplete, 2 = invalid, 3 = null (-1).
+@inline
+@overflow(wrap)
+fn parse_len_crlf(buf: [u8], start: u64) -> (u8, u64, u64) {
+    let n = buf.len()
+    if start >= n {
+        return (1u8, 0u64, start)
+    }
+    let b0 = buf[start]
+    if b0 == 45u8 {
+        // Check for -1\r\n
+        if start + 3u64 >= n {
+            return (1u8, 0u64, start)
+        }
+        if buf[start + 1u64] == 49u8 && buf[start + 2u64] == 13u8 && buf[start + 3u64] == 10u8 {
+            return (3u8, 0u64, start + 4u64)
+        }
+        return (2u8, 0u64, start)
+    }
+    if b0 < 48u8 || b0 > 57u8 {
+        return (2u8, 0u64, start)
+    }
+    let acc: u64 = (b0 - 48u8).to_u64()
+    let i = start + 1u64
+    while i < n {
+        let b = buf[i]
+        if b == 13u8 {
+            if i + 1u64 >= n {
+                return (1u8, 0u64, start)
+            }
+            if buf[i + 1u64] != 10u8 {
+                return (2u8, 0u64, start)
+            }
+            return (0u8, acc, i + 2u64)
+        }
+        if b < 48u8 || b > 57u8 {
+            return (2u8, 0u64, start)
+        }
+        if acc > 1844674407370955161u64 {
+            return (2u8, 0u64, start)
+        }
+        let d = (b - 48u8).to_u64()
+        let next = acc * 10u64
+        if next > 18446744073709551615u64 - d {
+            return (2u8, 0u64, start)
+        }
+        acc = next + d
+        i = i + 1u64
+    }
+    (1u8, 0u64, start)
+}
+
+/// NEON 16-byte SIMD scanner: counts consecutive `*1\r\n$4\r\nPING\r\n` frames starting at `start`.
+/// Compares all 14 bytes in a single `simd<u8, 16>` instruction!
+@inline
+@overflow(wrap)
+pub fn count_simd_pings(buf: [u8], start: u64) -> u64 {
+    let n = buf.len()
+    let pat = std.simd.u8x16.from_array([
+        42u8, 49u8, 13u8, 10u8, 36u8, 52u8, 13u8, 10u8,
+        80u8, 73u8, 78u8, 71u8, 13u8, 10u8, 0u8, 0u8,
+    ])
+    let pos = start
+    let count: u64 = 0u64
+    while pos + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(buf, pos)
+        let mask = std.simd.boolx16.bitmask(v == pat)
+        if (mask & 0x3FFFu32) != 0x3FFFu32 {
+            break
+        }
+        count = count + 1u64
+        pos = pos + 14u64
+    }
+    // Check final 14-byte tail if < 16 bytes remain
+    if pos + 14u64 <= n {
+        if buf[pos] == 42u8 && buf[pos + 1u64] == 49u8 && buf[pos + 2u64] == 13u8 && buf[pos + 3u64] == 10u8
+            && buf[pos + 4u64] == 36u8 && buf[pos + 5u64] == 52u8 && buf[pos + 6u64] == 13u8 && buf[pos + 7u64] == 10u8
+            && buf[pos + 8u64] == 80u8 && buf[pos + 9u64] == 73u8 && buf[pos + 10u64] == 78u8 && buf[pos + 11u64] == 71u8
+            && buf[pos + 12u64] == 13u8 && buf[pos + 13u64] == 10u8
+        {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+@inline(always)
+@overflow(wrap)
+fn parse_len_fast2(buf: [u8], pos: u64, n: u64) -> (u8, u64, u64) {
+    if pos + 3u64 <= n {
+        let d0 = buf[pos]
+        if d0 >= 48u8 && d0 <= 57u8 {
+            let b1 = buf[pos + 1u64]
+            if b1 == 13u8 && buf[pos + 2u64] == 10u8 {
+                return (0u8, (d0 - 48u8).to_u64(), pos + 3u64)
+            }
+            if pos + 4u64 <= n && b1 >= 48u8 && b1 <= 57u8 && buf[pos + 2u64] == 13u8 && buf[pos + 3u64] == 10u8 {
+                return (0u8, (d0 - 48u8).to_u64() * 10u64 + (b1 - 48u8).to_u64(), pos + 4u64)
+            }
+        }
+    }
+    parse_len_crlf(buf, pos)
+}
+
+/// Ultra-fast single-pass parser: handles `*1\r\n$4\r\nPING\r\n`, `*2\r\n$3\r\nGET\r\n$L\r\nK\r\n`,
+/// `*3\r\n$3\r\nSET\r\n$L1\r\nK\r\n$L2\r\nV\r\n`, and `*2\r\n$4\r\nINCR\r\n$L\r\nK\r\n` WITHOUT touching `spans`!
+/// Uses single-cycle 64-bit little-endian prefix checks for uppercase RESP2 GET/SET frames!
+/// Falls back seamlessly to `parse_cmd_spans` for all other commands.
+@inline
+@overflow(wrap)
+pub fn parse_fast_cmd(buf: [u8], mut spans: Vec<Span>) -> FastParseResult {
+    let n = buf.len()
+    if n == 0u64 {
+        return FastParseResult.Incomplete
+    }
+    // Ultra-fast 64-bit word match for uppercase `*2\r\n$3\r\nGET\r\n$` & `*3\r\n$3\r\nSET\r\n$`
+    if n >= 16u64 {
+        let w0 = std.bytes.load_u64_le(buf, 0u64)
+        // "*2\r\n$3\r\n" = 0x0a0d33240a0d322a
+        if w0 == 0x0a0d33240a0d322au64 {
+            let w1 = std.bytes.load_u64_le(buf, 8u64)
+            // "GET\r\n$" = 0x0000240a0d544547
+            if (w1 & 0x0000ffffffffffffu64) == 0x0000240a0d544547u64 {
+                let (kst, klen, kstart) = parse_len_fast2(buf, 14u64, n)
+                if kst == 1u8 { return FastParseResult.Incomplete }
+                if kst == 0u8 && klen <= MAX_BULK_LEN {
+                    if klen > n || kstart > n - klen || kstart + klen + 2u64 > n {
+                        return FastParseResult.Incomplete
+                    }
+                    let kend = kstart + klen
+                    if buf[kend] == 13u8 && buf[kend + 1u64] == 10u8 {
+                        return FastParseResult.Fast {
+                            op: OP_GET,
+                            consumed: kend + 2u64,
+                            k_start: kstart,
+                            k_end: kend,
+                            v_start: 0u64,
+                            v_end: 0u64,
+                        }
+                    }
+                }
+            }
+        } else if w0 == 0x0a0d33240a0d332au64 {
+            // "*3\r\n$3\r\n" + "SET\r\n$" = 0x0000240a0d544553
+            let w1 = std.bytes.load_u64_le(buf, 8u64)
+            if (w1 & 0x0000ffffffffffffu64) == 0x0000240a0d544553u64 {
+                let (kst, klen, kstart) = parse_len_fast2(buf, 14u64, n)
+                if kst == 1u8 { return FastParseResult.Incomplete }
+                if kst == 0u8 && klen <= MAX_BULK_LEN {
+                    if klen > n || kstart > n - klen || kstart + klen + 2u64 > n {
+                        return FastParseResult.Incomplete
+                    }
+                    let kend = kstart + klen
+                    if buf[kend] == 13u8 && buf[kend + 1u64] == 10u8 {
+                        let vpos = kend + 2u64
+                        if vpos >= n { return FastParseResult.Incomplete }
+                        if buf[vpos] == 36u8 {
+                            let (vst, vlen, vstart) = parse_len_fast2(buf, vpos + 1u64, n)
+                            if vst == 1u8 { return FastParseResult.Incomplete }
+                            if vst == 0u8 && vlen <= MAX_BULK_LEN {
+                                if vlen > n || vstart > n - vlen || vstart + vlen + 2u64 > n {
+                                    return FastParseResult.Incomplete
+                                }
+                                let vend = vstart + vlen
+                                if buf[vend] == 13u8 && buf[vend + 1u64] == 10u8 {
+                                    return FastParseResult.Fast {
+                                        op: OP_SET3,
+                                        consumed: vend + 2u64,
+                                        k_start: kstart,
+                                        k_end: kend,
+                                        v_start: vstart,
+                                        v_end: vend,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if buf[0] == 42u8 && n >= 12u64 {
+        let b1 = buf[1]
+        if buf[2] == 13u8 && buf[3] == 10u8 && buf[4] == 36u8 {
+            // *1\r\n$4\r\nPING\r\n (14 bytes)
+            if b1 == 49u8 && buf[5] == 52u8 && buf[6] == 13u8 && buf[7] == 10u8 {
+                if n < 14u64 {
+                    return FastParseResult.Incomplete
+                }
+                if eq4_upper(buf[8..12], 80u8, 73u8, 78u8, 71u8) && buf[12] == 13u8 && buf[13] == 10u8 {
+                    return FastParseResult.Fast {
+                        op: OP_PING,
+                        consumed: 14u64,
+                        k_start: 0u64,
+                        k_end: 0u64,
+                        v_start: 0u64,
+                        v_end: 0u64,
+                    }
+                }
+            }
+            // *2\r\n$3\r\nGET\r\n$L\r\n<key>\r\n
+            if b1 == 50u8 && buf[5] == 51u8 && buf[6] == 13u8 && buf[7] == 10u8 {
+                if n < 13u64 {
+                    return FastParseResult.Incomplete
+                }
+                if eq3_upper(buf[8..11], 71u8, 69u8, 84u8) && buf[11] == 13u8 && buf[12] == 10u8 {
+                    if n <= 13u64 {
+                        return FastParseResult.Incomplete
+                    }
+                    if buf[13] == 36u8 {
+                        let (kst, klen, kstart) = parse_len_crlf(buf, 14u64)
+                        if kst == 1u8 { return FastParseResult.Incomplete }
+                        if kst == 0u8 && klen <= MAX_BULK_LEN {
+                            if klen > n || kstart > n - klen || kstart + klen + 2u64 > n {
+                                return FastParseResult.Incomplete
+                            }
+                            let kend = kstart + klen
+                            if buf[kend] == 13u8 && buf[kend + 1u64] == 10u8 {
+                                return FastParseResult.Fast {
+                                    op: OP_GET,
+                                    consumed: kend + 2u64,
+                                    k_start: kstart,
+                                    k_end: kend,
+                                    v_start: 0u64,
+                                    v_end: 0u64,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // *2\r\n$4\r\nINCR\r\n$L\r\n<key>\r\n
+            if b1 == 50u8 && buf[5] == 52u8 && buf[6] == 13u8 && buf[7] == 10u8 {
+                if n < 14u64 {
+                    return FastParseResult.Incomplete
+                }
+                if eq4_upper(buf[8..12], 73u8, 78u8, 67u8, 82u8) && buf[12] == 13u8 && buf[13] == 10u8 {
+                    if n <= 14u64 {
+                        return FastParseResult.Incomplete
+                    }
+                    if buf[14] == 36u8 {
+                        let (kst, klen, kstart) = parse_len_crlf(buf, 15u64)
+                        if kst == 1u8 { return FastParseResult.Incomplete }
+                        if kst == 0u8 && klen <= MAX_BULK_LEN {
+                            if klen > n || kstart > n - klen || kstart + klen + 2u64 > n {
+                                return FastParseResult.Incomplete
+                            }
+                            let kend = kstart + klen
+                            if buf[kend] == 13u8 && buf[kend + 1u64] == 10u8 {
+                                return FastParseResult.Fast {
+                                    op: OP_INCR,
+                                    consumed: kend + 2u64,
+                                    k_start: kstart,
+                                    k_end: kend,
+                                    v_start: 0u64,
+                                    v_end: 0u64,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // *3\r\n$3\r\nSET\r\n$L1\r\n<key>\r\n$L2\r\n<val>\r\n
+            if b1 == 51u8 && buf[5] == 51u8 && buf[6] == 13u8 && buf[7] == 10u8 {
+                if n < 13u64 {
+                    return FastParseResult.Incomplete
+                }
+                if eq3_upper(buf[8..11], 83u8, 69u8, 84u8) && buf[11] == 13u8 && buf[12] == 10u8 {
+                    if n <= 13u64 {
+                        return FastParseResult.Incomplete
+                    }
+                    if buf[13] == 36u8 {
+                        let (kst, klen, kstart) = parse_len_crlf(buf, 14u64)
+                        if kst == 1u8 { return FastParseResult.Incomplete }
+                        if kst == 0u8 && klen <= MAX_BULK_LEN {
+                            if klen > n || kstart > n - klen || kstart + klen + 2u64 > n {
+                                return FastParseResult.Incomplete
+                            }
+                            let kend = kstart + klen
+                            if buf[kend] == 13u8 && buf[kend + 1u64] == 10u8 {
+                                let vpos = kend + 2u64
+                                if vpos >= n {
+                                    return FastParseResult.Incomplete
+                                }
+                                if buf[vpos] == 36u8 {
+                                    let (vst, vlen, vstart) = parse_len_crlf(buf, vpos + 1u64)
+                                    if vst == 1u8 { return FastParseResult.Incomplete }
+                                    if vst == 0u8 && vlen <= MAX_BULK_LEN {
+                                        if vlen > n || vstart > n - vlen || vstart + vlen + 2u64 > n {
+                                            return FastParseResult.Incomplete
+                                        }
+                                        let vend = vstart + vlen
+                                        if buf[vend] == 13u8 && buf[vend + 1u64] == 10u8 {
+                                            return FastParseResult.Fast {
+                                                op: OP_SET3,
+                                                consumed: vend + 2u64,
+                                                k_start: kstart,
+                                                k_end: kend,
+                                                v_start: vstart,
+                                                v_end: vend,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match parse_cmd_spans(buf, mut spans) {
+        .CompleteResp { consumed } => FastParseResult.GenericResp { consumed },
+        .CompleteInline { consumed } => FastParseResult.GenericInline { consumed },
+        .Incomplete => FastParseResult.Incomplete,
+        .Invalid { msg } => FastParseResult.Invalid { msg },
+    }
+}
+
+/// ZERO-COPY single-pass streaming parser for RESP2 array commands (`*N\r\n$L\r\n...\r\n`) and inline commands.
+/// Populates `spans` in place (reusing capacity, 0 heap allocations on steady state).
+pub fn parse_cmd_spans(buf: [u8], mut spans: Vec<Span>) -> CmdParseResult {
+    spans.clear()
+    let n = buf.len()
+    if n == 0u64 {
+        return CmdParseResult.Incomplete
+    }
+    let first = buf[0]
+
+    if first == 42u8 {
+        // '*' RESP2 multibulk array — single-pass hot path
+        let (st, count, cursor) = parse_len_crlf(buf, 1u64)
+        if st == 1u8 { return CmdParseResult.Incomplete }
+        if st == 3u8 { return CmdParseResult.CompleteResp { consumed: cursor } }
+        if st != 0u8 { return CmdParseResult.Invalid { msg: "ERR invalid multibulk length" } }
+        if count > MAX_ARRAY_LEN {
+            return CmdParseResult.Invalid { msg: "ERR multibulk length exceeds maximum" }
+        }
+        let pos = cursor
+        for _ in 0..count {
+            if pos >= n {
+                return CmdParseResult.Incomplete
+            }
+            if buf[pos] != 36u8 {
+                return CmdParseResult.Invalid { msg: "ERR Protocol error: expected '$'" }
+            }
+            let (bst, blen, body_start) = parse_len_crlf(buf, pos + 1u64)
+            if bst == 1u8 { return CmdParseResult.Incomplete }
+            if bst != 0u8 { return CmdParseResult.Invalid { msg: "ERR invalid bulk length" } }
+            if blen > MAX_BULK_LEN {
+                return CmdParseResult.Invalid { msg: "ERR bulk length exceeds maximum" }
+            }
+            if blen > n || body_start > n - blen || body_start + blen + 2u64 > n {
+                return CmdParseResult.Incomplete
+            }
+            let body_end = body_start + blen
+            if buf[body_end] != 13u8 || buf[body_end + 1u64] != 10u8 {
+                return CmdParseResult.Invalid { msg: "ERR missing CRLF after bulk payload" }
+            }
+            spans.push(Span { start: body_start, end: body_end })
+            pos = body_end + 2u64
+        }
+        return CmdParseResult.CompleteResp { consumed: pos }
+    }
+
+    // Inline command fast path (SIMD LF scan + zero-copy token spans)
+    let .Some(lf) = find_lf(buf, 0u64) else {
+        return CmdParseResult.Incomplete
+    }
+    let line_end = if lf > 0u64 && buf[lf - 1u64] == 13u8 { lf - 1u64 } else { lf }
+    let i: u64 = 0u64
+    while i < line_end {
+        while i < line_end && (buf[i] == 32u8 || buf[i] == 9u8) {
+            i = i + 1u64
+        }
+        if i >= line_end {
+            break
+        }
+        if buf[i] == 34u8 || buf[i] == 39u8 {
+            let q = buf[i]
+            i = i + 1u64
+            let tok_start = i
+            let closed = false
+            while i < line_end {
+                if buf[i] == q {
+                    spans.push(Span { start: tok_start, end: i })
+                    i = i + 1u64
+                    closed = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed {
+                return CmdParseResult.Invalid { msg: "ERR unbalanced quotes in request" }
+            }
+        } else {
+            let tok_start = i
+            while i < line_end && buf[i] != 32u8 && buf[i] != 9u8 {
+                i = i + 1u64
+            }
+            spans.push(Span { start: tok_start, end: i })
+        }
+    }
+    CmdParseResult.CompleteInline { consumed: lf + 1u64 }
+}
+
+// ==================== DIRECT ZERO-ALLOC WIRE ENCODERS ====================
+
+@inline
+pub fn write_ok(mut out: std.bytes.Bytes) {
+    out.push_str("+OK\r\n")
+}
+
+@inline
+pub fn write_pong(mut out: std.bytes.Bytes) {
+    out.push_str("+PONG\r\n")
+}
+
+@inline
+pub fn write_simple(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte(43u8)
+    out.push_str(s)
+    out.push_str("\r\n")
+}
+
+@inline
+pub fn write_error(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte(45u8)
+    // Messages can quote what the client sent; a line break there would end the reply early.
+    for b in std.bytes.of_str(s) { out.push_byte(if b == 13u8 || b == 10u8 { 32u8 } else { b }) }
+    out.push_str("\r\n")
+}
+
+@inline
+pub fn write_int(n: i64, mut out: std.bytes.Bytes) {
+    out.push_byte(58u8)
+    out.push_i64(n)
+    out.push_str("\r\n")
+}
+
+@cold
+fn write_bulk_long(bs: [u8], mut out: std.bytes.Bytes) {
+    let n = bs.len()
+    out.reserve(n + 24u64)
+    out.push_byte(36u8)
+    out.push_u64(n)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_bytes(bs)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write_bulk(bs: [u8], mut out: std.bytes.Bytes) {
+    let n = bs.len()
+    if n < 100u64 {
+        let _ = out.write_spare(n + 8u64) { mut w =>
+            w.push(36u8)
+            if n < 10u64 {
+                w.push((48u64 + n).to_u8())
+            } else {
+                w.push((48u64 + n / 10u64).to_u8())
+                w.push((48u64 + n % 10u64).to_u8())
+            }
+            w.push(13u8)
+            w.push(10u8)
+            w.push_bytes(bs)
+            w.push(13u8)
+            w.push(10u8)
+        }
+        return
+    }
+    write_bulk_long(bs, mut out)
+}
+
+@inline
+pub fn write_bulk_str(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte(36u8)
+    out.push_u64(s.len())
+    out.push_str("\r\n")
+    out.push_str(s)
+    out.push_str("\r\n")
+}
+
+@inline
+pub fn write_null_bulk(mut out: std.bytes.Bytes) {
+    out.push_str("$-1\r\n")
+}
+
+@inline
+pub fn write_null_array(mut out: std.bytes.Bytes) {
+    out.push_str("*-1\r\n")
+}
+
+@inline
+pub fn write_array_len(n: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(42u8)
+    out.push_u64(n)
+    out.push_str("\r\n")
+}
+
+/// Encode a RESP2 value directly into `out`.
+pub fn encode(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Simple(s) => write_simple(s, mut out),
+        .Error(s) => write_error(s, mut out),
+        .Integer(n) => write_int(n, mut out),
+        .Bulk(bs) => write_bulk(bs, mut out),
+        .NullBulk => write_null_bulk(mut out),
+        .Array(items) => {
+            write_array_len(items.len(), mut out)
+            for item in items {
+                encode(item, mut out)
+            }
+        },
+        .NullArray => write_null_array(mut out),
+    }
+}
+
+/// Encode a raw command argv as a RESP2 array (used for AOF logging).
+pub fn encode_command(argv: [Vec<u8>], mut out: std.bytes.Bytes) {
+    write_array_len(argv.len(), mut out)
+    for arg in argv {
+        write_bulk(arg, mut out)
+    }
+}
+
+/// Encode span-sliced argv as a RESP2 array (for inline commands logged to AOF).
+pub fn encode_spans_command(buf: [u8], spans: [Span], mut out: std.bytes.Bytes) {
+    write_array_len(spans.len(), mut out)
+    for sp in spans {
+        write_bulk(buf[sp.start..sp.end], mut out)
+    }
+}
+
+pub fn ok() -> Value {
+    Value.Simple("OK")
+}
+
+pub fn pong() -> Value {
+    Value.Simple("PONG")
+}
+
+pub fn err(msg: str) -> Value {
+    Value.Error(msg.clone())
+}
+
+pub fn bulk_str(s: str) -> Value {
+    Value.Bulk(std.bytes.of_str(s))
+}
