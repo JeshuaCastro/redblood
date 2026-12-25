@@ -109,7 +109,7 @@ Requests per second, relative to each server (above 1.00x means Redblood is fast
 
 Read these with care:
 
-- **Garnet ran in two setups**, limited to 2 threads and unlimited. Every ratio uses whichever was faster in that test. Other settings made no difference to its speed.
+- **Garnet ran in two setups**, limited to 2 threads and unlimited. Every ratio uses whichever was faster in that test. A larger index and Garnet's full defaults made it no faster overall.
 - **Garnet wins with 50 clients sending batches of 128** on x86-64.
 - **The CPU matters.** The table comes from an AMD EPYC 7763 and an Arm Neoverse-N2. An earlier run landed on an Intel Xeon 6975P-C, and there Redblood without busy polling reached only 0.79x to 0.88x of Garnet with 2 clients and batches of 16 or 64.
 - **Client and server share one small virtual machine.** Nothing here shows how either server behaves over a real network or on many cores.
